@@ -1,0 +1,10 @@
+/bin/
+/dist/
+*.test
+*.out
+*.prof
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+/results/*.tmp
