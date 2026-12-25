@@ -8,3 +8,6 @@ __pycache__/
 *.pyc
 .DS_Store
 /results/*.tmp
+
+# Apigee app keys written by gateway/scripts/3-setup-products.ps1
+/gateway/.keys.json

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<OAuthV2 continueOnError="false" enabled="true" name="OA-GenerateToken">
+  <DisplayName>OA-GenerateToken</DisplayName>
+  <!-- Client credentials come from the Authorization: Basic header (app key:secret).
+       Granted scopes are limited to the API product's scopes (exp-pro has config.write). -->
+  <Operation>GenerateAccessToken</Operation>
+  <SupportedGrantTypes>
+    <GrantType>client_credentials</GrantType>
+  </SupportedGrantTypes>
+  <GrantType>request.formparam.grant_type</GrantType>
+  <Scope>request.formparam.scope</Scope>
+  <ExpiresIn>1800000</ExpiresIn>
+  <GenerateResponse enabled="true"/>
+</OAuthV2>

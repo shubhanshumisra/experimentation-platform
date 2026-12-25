@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AssignMessage continueOnError="false" enabled="true" name="AM-Error403Scope">
+  <DisplayName>AM-Error403Scope</DisplayName>
+  <Set>
+    <StatusCode>403</StatusCode>
+    <ReasonPhrase>Forbidden</ReasonPhrase>
+    <Payload contentType="application/json">{"error":"token lacks scope config.write"}</Payload>
+  </Set>
+  <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</AssignMessage>

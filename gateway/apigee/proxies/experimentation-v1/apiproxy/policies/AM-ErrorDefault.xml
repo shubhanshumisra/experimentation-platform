@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AssignMessage continueOnError="false" enabled="true" name="AM-ErrorDefault">
+  <DisplayName>AM-ErrorDefault</DisplayName>
+  <!-- Any other gateway fault (target unreachable, timeout, ...): keep the status, JSON body. -->
+  <Set>
+    <Payload contentType="application/json">{"error":"gateway: {fault.name}"}</Payload>
+  </Set>
+  <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</AssignMessage>

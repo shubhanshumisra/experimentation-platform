@@ -5,6 +5,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -31,6 +33,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /exposure", s.exposure)
 	mux.HandleFunc("POST /metric", s.metric)
 	mux.HandleFunc("GET /results/{exp}", s.results)
+	mux.HandleFunc("GET /results/{exp}/stream", s.resultsStream)
 	return mux
 }
 
@@ -112,32 +115,130 @@ func (s *Server) metric(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
-// GET /results/{exp}?metric=M&control=C&alpha=0.05&tau=0.2
+// parseResultsRequest reads the query shared by /results/{exp} and its stream:
 //
+//	?metric=M&control=C&alpha=0.05&tau=0.2
 //	&guardrail=latency_ms:50:lower  (metric:margin:higher|lower, repeatable)
-func (s *Server) results(w http.ResponseWriter, r *http.Request) {
+func parseResultsRequest(r *http.Request) (analysis.Request, error) {
 	q := r.URL.Query()
 	req := analysis.Request{Experiment: r.PathValue("exp"), Metric: q.Get("metric"), Control: q.Get("control")}
 	if req.Metric == "" {
-		writeJSON(w, 400, map[string]string{"error": "metric is required"})
-		return
+		return req, errors.New("metric is required")
 	}
 	req.Alpha, _ = strconv.ParseFloat(q.Get("alpha"), 64)
 	req.Tau, _ = strconv.ParseFloat(q.Get("tau"), 64)
 	for _, g := range q["guardrail"] {
 		spec, err := analysis.ParseGuardrail(g)
 		if err != nil {
-			writeErr(w, 400, err)
-			return
+			return req, err
 		}
 		req.Guardrails = append(req.Guardrails, spec)
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	return req, nil
+}
+
+func (s *Server) analyze(ctx context.Context, req analysis.Request) (*analysis.Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	res, err := analysis.Analyze(ctx, s.Store, s.Client.Config(), req)
+	return analysis.Analyze(ctx, s.Store, s.Client.Config(), req)
+}
+
+// GET /results/{exp}?metric=M... (see parseResultsRequest)
+func (s *Server) results(w http.ResponseWriter, r *http.Request) {
+	req, err := parseResultsRequest(r)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	res, err := s.analyze(r.Context(), req)
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
 	writeJSON(w, 200, res)
+}
+
+// Limits for the stream's ?interval= parameter.
+const (
+	minStreamInterval     = 100 * time.Millisecond
+	maxStreamInterval     = time.Minute
+	defaultStreamInterval = 2 * time.Second
+)
+
+// GET /results/{exp}/stream?metric=M[&interval=2s][&max=N] plus the /results
+// query parameters. Server-sent events: one "readout" event per interval with
+// the same JSON body as /results, numbered by "id". The request is validated
+// and the first readout computed before any header is sent, so a bad request
+// still gets a plain 400 JSON error. The stream ends after max events (0 or
+// absent = until the client disconnects). A failed readout mid-stream is sent
+// as an "error" event and the stream continues.
+func (s *Server) resultsStream(w http.ResponseWriter, r *http.Request) {
+	req, err := parseResultsRequest(r)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	q := r.URL.Query()
+	interval := defaultStreamInterval
+	if v := q.Get("interval"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < minStreamInterval || d > maxStreamInterval {
+			writeJSON(w, 400, map[string]string{"error": "interval must be a duration between 100ms and 1m"})
+			return
+		}
+		interval = d
+	}
+	max := 0
+	if v := q.Get("max"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			writeJSON(w, 400, map[string]string{"error": "max must be a positive integer"})
+			return
+		}
+		max = n
+	}
+	first, err := s.analyze(r.Context(), req)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no") // ask intermediaries not to buffer
+	w.WriteHeader(http.StatusOK)
+	if _, err := fmt.Fprintf(w, "retry: %d\n\n", interval.Milliseconds()); err != nil {
+		return
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var res *analysis.Result = first
+	for id := 1; ; id++ {
+		event, payload := "readout", any(res)
+		if res == nil {
+			event, payload = "error", map[string]string{"error": err.Error()}
+		}
+		b, _ := json.Marshal(payload)
+		if _, werr := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", id, event, b); werr != nil {
+			return
+		}
+		if rc.Flush() != nil {
+			return
+		}
+		if max > 0 && id >= max {
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+		}
+		res, err = s.analyze(r.Context(), req)
+		if err != nil {
+			res = nil
+		}
+	}
 }

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<OAuthV2 continueOnError="false" enabled="true" name="OA-VerifyConfigWrite">
+  <DisplayName>OA-VerifyConfigWrite</DisplayName>
+  <!-- Bearer token from the experimentation-oauth proxy, with scope config.write. -->
+  <Operation>VerifyAccessToken</Operation>
+  <Scope>config.write</Scope>
+</OAuthV2>

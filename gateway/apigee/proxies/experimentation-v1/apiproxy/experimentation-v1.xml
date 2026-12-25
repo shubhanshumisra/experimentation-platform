@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<APIProxy name="experimentation-v1">
+  <DisplayName>experimentation-v1</DisplayName>
+  <Description>Experimentation API: API keys + API products, OAuth for config publishing, spike arrest, quota, response cache, SSE pass-through, Cloud Run backend with Google ID tokens.</Description>
+</APIProxy>

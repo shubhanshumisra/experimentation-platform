@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ProxyEndpoint name="default">
+  <Description>POST /v1/oauth/token with grant_type=client_credentials and HTTP Basic client credentials.</Description>
+  <FaultRules>
+    <FaultRule name="invalid-client">
+      <Condition>oauthV2.OA-GenerateToken.failed = true</Condition>
+      <Step><Name>AM-Error401Client</Name></Step>
+    </FaultRule>
+  </FaultRules>
+  <PreFlow name="PreFlow">
+    <Request/>
+    <Response/>
+  </PreFlow>
+  <Flows>
+    <Flow name="token">
+      <Condition>(proxy.pathsuffix MatchesPath "/token") and (request.verb = "POST")</Condition>
+      <Request>
+        <Step><Name>OA-GenerateToken</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="notFound">
+      <Request>
+        <Step><Name>RF-NotFound</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+  </Flows>
+  <PostFlow name="PostFlow">
+    <Request/>
+    <Response/>
+  </PostFlow>
+  <HTTPProxyConnection>
+    <BasePath>/v1/oauth</BasePath>
+  </HTTPProxyConnection>
+  <!-- No target: Apigee answers the token request itself. -->
+  <RouteRule name="noroute"/>
+</ProxyEndpoint>

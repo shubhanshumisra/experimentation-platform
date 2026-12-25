@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ProxyEndpoint name="default">
+  <Description>Public face of the experimentation API at /v1/exp.</Description>
+
+  <!-- Gateway errors use the backend's {"error": ...} shape. Order matters:
+       the first matching FaultRule wins. -->
+  <FaultRules>
+    <FaultRule name="invalid-api-key">
+      <Condition>verifyapikey.VA-VerifyKey.failed = true</Condition>
+      <Step><Name>AM-Error401Key</Name></Step>
+    </FaultRule>
+    <FaultRule name="insufficient-scope">
+      <Condition>(oauthV2.OA-VerifyConfigWrite.failed = true) and (fault.name = "InsufficientScope")</Condition>
+      <Step><Name>AM-Error403Scope</Name></Step>
+    </FaultRule>
+    <FaultRule name="invalid-token">
+      <Condition>oauthV2.OA-VerifyConfigWrite.failed = true</Condition>
+      <Step><Name>AM-Error401Token</Name></Step>
+    </FaultRule>
+    <FaultRule name="spike-arrest">
+      <Condition>ratelimit.SA-PerApp.failed = true</Condition>
+      <Step><Name>AM-Error429Spike</Name></Step>
+    </FaultRule>
+    <FaultRule name="quota">
+      <Condition>ratelimit.Q-ProductQuota.failed = true</Condition>
+      <Step><Name>JS-QuotaRetryAfter</Name></Step>
+      <Step><Name>AM-Error429Quota</Name></Step>
+    </FaultRule>
+  </FaultRules>
+  <DefaultFaultRule name="default">
+    <AlwaysEnforce>false</AlwaysEnforce>
+    <Step><Name>AM-ErrorDefault</Name></Step>
+  </DefaultFaultRule>
+
+  <PreFlow name="PreFlow">
+    <Request>
+      <!-- Everything but the health check needs a key. -->
+      <Step>
+        <Name>VA-VerifyKey</Name>
+        <Condition>(proxy.pathsuffix != "/healthz")</Condition>
+      </Step>
+      <Step>
+        <Name>SA-PerApp</Name>
+        <Condition>(proxy.pathsuffix != "/healthz")</Condition>
+      </Step>
+      <Step>
+        <Name>Q-ProductQuota</Name>
+        <Condition>(proxy.pathsuffix != "/healthz")</Condition>
+      </Step>
+      <Step>
+        <Name>AM-StripCredentials</Name>
+      </Step>
+    </Request>
+    <Response/>
+  </PreFlow>
+
+  <Flows>
+    <Flow name="healthz">
+      <Condition>(proxy.pathsuffix MatchesPath "/healthz") and (request.verb = "GET")</Condition>
+      <Request/>
+      <Response/>
+    </Flow>
+    <Flow name="assign">
+      <Condition>(proxy.pathsuffix MatchesPath "/assign") and (request.verb = "GET")</Condition>
+      <Request/>
+      <Response/>
+    </Flow>
+    <Flow name="logExposure">
+      <Condition>(proxy.pathsuffix MatchesPath "/exposure") and (request.verb = "POST")</Condition>
+      <Request/>
+      <Response/>
+    </Flow>
+    <Flow name="logMetric">
+      <Condition>(proxy.pathsuffix MatchesPath "/metric") and (request.verb = "POST")</Condition>
+      <Request/>
+      <Response/>
+    </Flow>
+    <Flow name="getConfig">
+      <Condition>(proxy.pathsuffix MatchesPath "/config") and (request.verb = "GET")</Condition>
+      <Request/>
+      <Response/>
+    </Flow>
+    <Flow name="putConfig">
+      <Description>Publishing a config needs a bearer token with the config.write scope.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/config") and (request.verb = "PUT")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyConfigWrite</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <!-- The stream flow must come before the results flow. -->
+    <Flow name="streamResults">
+      <Description>Server-sent events: never cached; routed to the sse target, whose EventFlow streams it.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/results/*/stream") and (request.verb = "GET")</Condition>
+      <Request/>
+      <Response/>
+    </Flow>
+    <Flow name="getResults">
+      <Condition>(proxy.pathsuffix MatchesPath "/results/*") and (request.verb = "GET")</Condition>
+      <Request>
+        <Step><Name>RC-Results</Name></Step>
+      </Request>
+      <Response>
+        <Step><Name>RC-Results</Name></Step>
+      </Response>
+    </Flow>
+    <Flow name="notFound">
+      <Request>
+        <Step><Name>RF-NotFound</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+  </Flows>
+
+  <PostFlow name="PostFlow">
+    <Request/>
+    <Response>
+      <Step>
+        <Name>AM-CacheHitHeader</Name>
+        <Condition>(proxy.pathsuffix MatchesPath "/results/*") and (request.verb = "GET")</Condition>
+      </Step>
+    </Response>
+  </PostFlow>
+
+  <HTTPProxyConnection>
+    <BasePath>/v1/exp</BasePath>
+  </HTTPProxyConnection>
+  <RouteRule name="sse">
+    <Condition>(proxy.pathsuffix MatchesPath "/results/*/stream") and (request.verb = "GET")</Condition>
+    <TargetEndpoint>sse</TargetEndpoint>
+  </RouteRule>
+  <RouteRule name="default">
+    <TargetEndpoint>default</TargetEndpoint>
+  </RouteRule>
+</ProxyEndpoint>

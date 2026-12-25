@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<APIProxy name="experimentation-oauth">
+  <DisplayName>experimentation-oauth</DisplayName>
+  <Description>OAuth 2.0 client-credentials token endpoint for the experimentation API (scope config.write).</Description>
+</APIProxy>

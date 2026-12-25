@@ -26,6 +26,12 @@ analytics store:
 - **HTTP API + CLI** (`internal/api`, `cmd/expctl`): `/assign`, `/exposure`,
   `/metric`, `/config` (PUT publishes a new version), `/results/{exp}`;
   `expctl serve | simulate | demo | assign`.
+- **API gateway** (`gateway/`): the API published through **Apigee X** in front
+  of a private Cloud Run service: OpenAPI 3 spec, API keys and API products
+  (free / pro tiers), OAuth 2.0 client credentials for config publishing, spike
+  arrest and per-product quota, a response cache on readouts, uniform JSON
+  errors, and a server-sent-events stream of live readouts
+  (`GET /results/{exp}/stream`). See [gateway/README.md](gateway/README.md).
 
 ## Resume bullets (measured, see RESULTS.md)
 
@@ -63,6 +69,7 @@ curl -X POST localhost:8089/exposure -d '{"unit":"user-42","exp":"monthly_price"
 curl -X POST localhost:8089/metric   -d '{"unit":"user-42","metric":"lessons","value":3}'
 curl 'localhost:8089/results/monthly_price?metric=lessons&guardrail=latency_ms:10:lower'
 curl -X PUT localhost:8089/config -d @config.json   # version 0 = auto-bump; every SDK refreshes
+curl -N 'localhost:8089/results/monthly_price/stream?metric=lessons&interval=1s&max=5'   # SSE readouts
 ```
 
 ## Design notes
@@ -127,6 +134,7 @@ the effect size you care about.
 
 ```
 cmd/expctl              CLI: serve, simulate, demo, assign
+cmd/gwload              open-loop load generator for the gateway (status mix, latency percentiles)
 internal/assign         hash, config + validation, evaluate, SDK client (push+poll), publisher
 internal/pubsub         Bus interface, in-process bus, Redis adapter
 internal/exposure       Exposure/Metric types, batched async Logger, Memory and ClickHouse sinks/stores
@@ -135,6 +143,7 @@ internal/analysis       experiment readout over a Store
 internal/sim            A/A and A/B simulation with peeking
 internal/plot           PNG figures (gonum/plot)
 results/                simulation.json, clickhouse_demo.json, *.png, horizon8000/
+gateway/                Apigee X proxies, OpenAPI spec, deploy / smoke / load-test scripts
 ```
 
 ## License

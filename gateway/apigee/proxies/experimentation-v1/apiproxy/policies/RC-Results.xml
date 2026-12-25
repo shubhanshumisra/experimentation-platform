@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ResponseCache continueOnError="false" enabled="true" name="RC-Results">
+  <DisplayName>RC-Results</DisplayName>
+  <!-- Readouts are recomputed over all exposures; a 5 s cache absorbs dashboard polling. -->
+  <CacheKey>
+    <Prefix>results</Prefix>
+    <KeyFragment ref="proxy.pathsuffix"/>
+    <KeyFragment ref="request.querystring"/>
+  </CacheKey>
+  <ExpirySettings>
+    <TimeoutInSeconds>5</TimeoutInSeconds>
+  </ExpirySettings>
+  <SkipCacheLookup>request.header.cache-control = "no-cache"</SkipCacheLookup>
+  <ExcludeErrorResponse>true</ExcludeErrorResponse>
+</ResponseCache>

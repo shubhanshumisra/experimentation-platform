@@ -1,0 +1,7 @@
+# Files not uploaded by `gcloud run deploy --source .` (Cloud Build only needs the Go sources).
+.git
+.gitignore
+bin/
+results/
+gateway/
+*.md

@@ -1,0 +1,455 @@
+openapi: 3.0.3
+info:
+  title: Experimentation API (via Apigee X)
+  version: 1.0.0
+  description: |
+    Assignment, exposure/metric ingestion, config publishing and experiment
+    readouts for the experimentation platform, as exposed through the Apigee X
+    proxy `experimentation-v1`.
+
+    * Every call except `/healthz` needs an API key (`x-api-key` header) from an
+      Apigee developer app subscribed to an API product (`exp-free` or `exp-pro`).
+    * `PUT /config` additionally needs an OAuth 2.0 bearer token with the
+      `config.write` scope, obtained with the client-credentials grant from
+      `POST /v1/oauth/token` (proxy `experimentation-oauth`).
+    * The gateway adds rate limits: a per-second spike arrest and a per-minute
+      quota whose size comes from the API product. Limits are reported as 429.
+    * Gateway errors use the same `{"error": ...}` body as the backend.
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+  - url: https://{host}/v1/exp
+    variables:
+      host:
+        default: example.apigee.net
+        description: Apigee environment group hostname
+tags:
+  - name: assignment
+    description: Which variant a unit gets
+  - name: ingestion
+    description: Exposure and metric events
+  - name: config
+    description: Versioned assignment config
+  - name: results
+    description: Experiment readouts, one-shot or streamed
+  - name: ops
+    description: Health checks
+security:
+  - apiKey: []
+paths:
+  /healthz:
+    get:
+      tags: [ops]
+      summary: Liveness check (no key needed)
+      operationId: healthz
+      security: []
+      responses:
+        "200":
+          description: Backend reachable
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: ok
+  /assign:
+    get:
+      tags: [assignment]
+      summary: Assign a unit to every running experiment, or to one
+      operationId: assign
+      parameters:
+        - name: unit
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+          example: user-42
+        - name: exp
+          in: query
+          required: false
+          description: Only this experiment; 404 if the unit is not in it.
+          schema: { type: string }
+      responses:
+        "200":
+          description: Assignment result (all experiments) or a single assignment (with `exp`)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/AssignResult"
+                  - $ref: "#/components/schemas/Assignment"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: The unit is not in the requested experiment
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  unit: { type: string }
+                  experiment: { type: string }
+                  assigned: { type: boolean, example: false }
+                  inHoldout: { type: boolean }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /exposure:
+    post:
+      tags: [ingestion]
+      summary: Log that a variant actually affected a unit
+      operationId: logExposure
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Exposure" }
+      responses:
+        "202": { description: "Accepted for batched, asynchronous write" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /metric:
+    post:
+      tags: [ingestion]
+      summary: Log a metric event for a unit
+      operationId: logMetric
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Metric" }
+      responses:
+        "202": { description: "Accepted for batched, asynchronous write" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /config:
+    get:
+      tags: [config]
+      summary: Current assignment config
+      operationId: getConfig
+      responses:
+        "200":
+          description: The config every SDK is serving
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Config" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    put:
+      tags: [config]
+      summary: Publish a new config version (pushed to every SDK)
+      description: Version 0 means "next version". Needs API key and an OAuth token with `config.write`.
+      operationId: putConfig
+      security:
+        - apiKey: []
+          oauth2: [config.write]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Config" }
+      responses:
+        "200":
+          description: Stored config with its assigned version
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Config" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Token lacks the config.write scope
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /results/{exp}:
+    get:
+      tags: [results]
+      summary: Experiment readout (SRM, Welch, CUPED, mSPRT, guardrails)
+      description: Cached at the gateway for a few seconds per (experiment, query).
+      operationId: getResults
+      parameters:
+        - $ref: "#/components/parameters/Exp"
+        - $ref: "#/components/parameters/Metric"
+        - $ref: "#/components/parameters/Control"
+        - $ref: "#/components/parameters/Alpha"
+        - $ref: "#/components/parameters/Tau"
+        - $ref: "#/components/parameters/Guardrail"
+      responses:
+        "200":
+          description: Readout
+          headers:
+            X-Cache-Hit:
+              description: true when served from the gateway's response cache
+              schema: { type: string, enum: ["true", "false"] }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readout" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /results/{exp}/stream:
+    get:
+      tags: [results]
+      summary: Live readouts as server-sent events
+      description: |
+        `text/event-stream`. Each event is
+        `id: <n>` / `event: readout` / `data: <Readout JSON>` (or `event: error`
+        with `{"error": ...}` if one readout fails; the stream continues).
+        The first frame is `retry: <interval ms>`. The stream ends after `max`
+        events or when the client disconnects. Not cached.
+      operationId: streamResults
+      parameters:
+        - $ref: "#/components/parameters/Exp"
+        - $ref: "#/components/parameters/Metric"
+        - $ref: "#/components/parameters/Control"
+        - $ref: "#/components/parameters/Alpha"
+        - $ref: "#/components/parameters/Tau"
+        - $ref: "#/components/parameters/Guardrail"
+        - name: interval
+          in: query
+          description: Time between readouts, a Go duration from 100ms to 1m.
+          schema: { type: string, default: 2s, example: 500ms }
+        - name: max
+          in: query
+          description: "Stop after this many events (default: until disconnect)."
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                example: |
+                  retry: 2000
+
+                  id: 1
+                  event: readout
+                  data: {"experiment":"monthly_price","metric":"lessons", ...}
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: Consumer key of an Apigee developer app
+    oauth2:
+      type: oauth2
+      description: Client-credentials grant against the experimentation-oauth proxy
+      flows:
+        clientCredentials:
+          tokenUrl: https://example.apigee.net/v1/oauth/token
+          scopes:
+            config.write: Publish assignment configs
+  parameters:
+    Exp:
+      name: exp
+      in: path
+      required: true
+      schema: { type: string }
+      example: monthly_price
+    Metric:
+      name: metric
+      in: query
+      required: true
+      schema: { type: string, minLength: 1 }
+      example: lessons
+    Control:
+      name: control
+      in: query
+      description: "Control variant (default: the experiment's first variant)"
+      schema: { type: string }
+    Alpha:
+      name: alpha
+      in: query
+      schema: { type: number, default: 0.05, minimum: 0, maximum: 1 }
+    Tau:
+      name: tau
+      in: query
+      description: mSPRT mixing scale (0 = automatic)
+      schema: { type: number, minimum: 0 }
+    Guardrail:
+      name: guardrail
+      in: query
+      description: "metric:margin:higher|lower; repeatable"
+      style: form
+      explode: true
+      schema:
+        type: array
+        items: { type: string, pattern: "^[^:]+:[0-9.]+:(higher|lower)$" }
+      example: ["latency_ms:10:lower"]
+  responses:
+    BadRequest:
+      description: Invalid input
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing or invalid API key or token (from the gateway)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    TooManyRequests:
+      description: Spike arrest or quota exceeded (from the gateway)
+      headers:
+        Retry-After:
+          description: Seconds until the limit resets
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, example: metric is required }
+    Assignment:
+      type: object
+      properties:
+        experiment: { type: string }
+        layer: { type: string }
+        variant: { type: string }
+        bucket: { type: integer, minimum: 0, maximum: 9999 }
+    AssignResult:
+      type: object
+      properties:
+        unit: { type: string }
+        configVersion: { type: integer, format: int64 }
+        inHoldout: { type: boolean }
+        assignments:
+          type: array
+          nullable: true
+          items: { $ref: "#/components/schemas/Assignment" }
+    Exposure:
+      type: object
+      required: [unit, exp, variant]
+      properties:
+        unit: { type: string, minLength: 1 }
+        exp: { type: string, minLength: 1 }
+        variant: { type: string, minLength: 1 }
+        layer: { type: string }
+        ts: { type: string, format: date-time }
+    Metric:
+      type: object
+      required: [unit, metric]
+      properties:
+        unit: { type: string, minLength: 1 }
+        metric: { type: string, minLength: 1 }
+        value: { type: number }
+        ts: { type: string, format: date-time }
+    Config:
+      type: object
+      required: [layers, experiments]
+      properties:
+        version: { type: integer, format: int64, description: "0 on PUT = next version" }
+        holdout:
+          type: object
+          properties:
+            salt: { type: string }
+            bps: { type: integer, minimum: 0, maximum: 10000 }
+        layers:
+          type: array
+          items:
+            type: object
+            required: [name, salt]
+            properties:
+              name: { type: string }
+              salt: { type: string }
+        experiments:
+          type: array
+          items:
+            type: object
+            required: [key, layer, status, salt, ranges, variants]
+            properties:
+              key: { type: string }
+              layer: { type: string }
+              status: { type: string, enum: [draft, running, stopped] }
+              salt: { type: string }
+              ranges:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    lo: { type: integer, minimum: 0, maximum: 10000 }
+                    hi: { type: integer, minimum: 0, maximum: 10000 }
+              variants:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    weight: { type: integer, minimum: 1 }
+    Welch:
+      type: object
+      properties:
+        diff: { type: number }
+        se: { type: number }
+        t: { type: number }
+        df: { type: number }
+        p: { type: number }
+        ciLow: { type: number }
+        ciHigh: { type: number }
+    MSPRTStep:
+      type: object
+      properties:
+        diff: { type: number }
+        lambda: { type: number }
+        p: { type: number, description: Always-valid p-value }
+        ciLow: { type: number }
+        ciHigh: { type: number }
+        reject: { type: boolean }
+    Readout:
+      type: object
+      properties:
+        experiment: { type: string }
+        metric: { type: string }
+        control: { type: string }
+        controlN: { type: integer }
+        controlMean: { type: number }
+        srm:
+          type: object
+          properties:
+            observed: { type: object, additionalProperties: { type: integer } }
+            expected: { type: object, additionalProperties: { type: number } }
+            chiSq: { type: number }
+            df: { type: integer }
+            p: { type: number }
+            alarm: { type: boolean }
+        variants:
+          type: array
+          items:
+            type: object
+            properties:
+              variant: { type: string }
+              n: { type: integer }
+              mean: { type: number }
+              welch: { $ref: "#/components/schemas/Welch" }
+              cuped:
+                type: object
+                properties:
+                  theta: { type: number }
+                  varianceReduction: { type: number }
+                  meanX: { type: number }
+              cupedWelch: { $ref: "#/components/schemas/Welch" }
+              msprt: { $ref: "#/components/schemas/MSPRTStep" }
+              cupedMsprt: { $ref: "#/components/schemas/MSPRTStep" }
+              guardrails:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    metric: { type: string }
+                    higherIsBetter: { type: boolean }
+                    margin: { type: number }
+                    diff: { type: number }
+                    bound: { type: number }
+                    p: { type: number }
+                    pass: { type: boolean }
+                    inconclusive: { type: boolean }
+        warnings:
+          type: array
+          items: { type: string }

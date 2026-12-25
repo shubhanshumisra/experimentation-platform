@@ -1,0 +1,32 @@
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
+  gateway-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: apigeelint (Apigee X profile; fails on errors)
+        working-directory: gateway
+        run: |
+          for p in experimentation-v1 experimentation-oauth; do
+            npx --yes apigeelint --profile apigeex -s "apigee/proxies/$p/apiproxy" -f table.js
+          done
+      - name: OpenAPI lint
+        working-directory: gateway
+        run: npx --yes @redocly/cli lint openapi/experimentation-api.yaml

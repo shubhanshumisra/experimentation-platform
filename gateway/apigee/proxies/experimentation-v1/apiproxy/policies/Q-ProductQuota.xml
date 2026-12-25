@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Quota continueOnError="false" enabled="true" name="Q-ProductQuota" type="flexi">
+  <DisplayName>Q-ProductQuota</DisplayName>
+  <!-- Per-app quota whose size comes from the API product (60/min free, 600/min pro). -->
+  <Allow count="60" countRef="verifyapikey.VA-VerifyKey.apiproduct.developer.quota.limit"/>
+  <Interval ref="verifyapikey.VA-VerifyKey.apiproduct.developer.quota.interval">1</Interval>
+  <TimeUnit ref="verifyapikey.VA-VerifyKey.apiproduct.developer.quota.timeunit">minute</TimeUnit>
+  <Identifier ref="client_id"/>
+  <Distributed>true</Distributed>
+  <Synchronous>true</Synchronous>
+</Quota>

@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -103,6 +104,17 @@ func openBus(redisAddr string) pubsub.Bus {
 	return pubsub.NewRedis(rdb)
 }
 
+// flagSet reports whether the named flag was given on the command line.
+func flagSet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", ":8089", "listen address")
@@ -110,7 +122,12 @@ func serve(args []string) error {
 	rd := fs.String("redis", "", "Redis addr for config pub/sub; empty = in-process bus")
 	cfgPath := fs.String("config", "", "initial config JSON (default: built-in demo config)")
 	_ = fs.Parse(args)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Cloud Run (and similar platforms) set PORT; it wins unless -addr was given.
+	if p := os.Getenv("PORT"); p != "" && !flagSet(fs, "addr") {
+		*addr = ":" + p
+	}
+	// Cloud Run sends SIGTERM before stopping an instance.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	cfg := defaultConfig()
@@ -140,7 +157,13 @@ func serve(args []string) error {
 
 	srv := &api.Server{Client: client, Publisher: assign.NewPublisher(store, bus), Logger: logger, Store: rstore}
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler()}
-	go func() { <-ctx.Done(); _ = hs.Shutdown(context.Background()) }()
+	go func() {
+		<-ctx.Done()
+		// Give in-flight requests (and open SSE streams, which end on shutdown) up to 10 s.
+		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = hs.Shutdown(sctx)
+	}()
 	slog.Info("listening", "addr", *addr, "clickhouse", *ch != "", "redis", *rd != "")
 	if err := hs.ListenAndServe(); err != http.ErrServerClosed {
 		return err
