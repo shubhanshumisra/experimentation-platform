@@ -18,9 +18,23 @@ const Buckets = 10_000
 // every experiment sees an independent permutation of the same units: the
 // bucket a unit lands in for layer A says nothing about its bucket in layer B.
 func Bucket(salt, unit string) int {
-	h := xxhash.New()
-	_, _ = h.WriteString(salt)
-	_, _ = h.WriteString(":")
-	_, _ = h.WriteString(unit)
-	return int(h.Sum64() % Buckets)
+	var d xxhash.Digest // on the stack: no allocation per call
+	d.Reset()
+	_, _ = d.WriteString(salt)
+	_, _ = d.WriteString(":")
+	_, _ = d.WriteString(unit)
+	return int(d.Sum64() % Buckets)
+}
+
+// armBucket is Bucket(layerSalt+"/"+expSalt, unit) without building the
+// joined salt: the hashed bytes are identical, so arms do not change.
+func armBucket(layerSalt, expSalt, unit string) int {
+	var d xxhash.Digest
+	d.Reset()
+	_, _ = d.WriteString(layerSalt)
+	_, _ = d.WriteString("/")
+	_, _ = d.WriteString(expSalt)
+	_, _ = d.WriteString(":")
+	_, _ = d.WriteString(unit)
+	return int(d.Sum64() % Buckets)
 }

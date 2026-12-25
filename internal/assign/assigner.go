@@ -46,16 +46,14 @@ func (c *Config) InHoldout(unit string) bool {
 func (c *Config) Evaluate(unit string) Result {
 	inHoldout := c.InHoldout(unit)
 	res := Result{Unit: unit, ConfigVersion: c.Version, InHoldout: inHoldout}
-	salts := make(map[string]string, len(c.Layers))
-	for _, l := range c.Layers {
-		salts[l.Name] = l.Salt
-	}
+	// One allocation per call: the result slice, sized once.
+	res.Assignments = make([]Assignment, 0, len(c.Experiments))
 	for i := range c.Experiments {
 		e := &c.Experiments[i]
 		if e.Status == StatusReady || e.Status == StatusCancelled {
 			continue
 		}
-		b := Bucket(salts[e.Layer]+"/"+e.Salt, unit)
+		b := armBucket(c.layerSalt(e.Layer), e.Salt, unit)
 		arm := ArmHoldout
 		if !inHoldout {
 			arm = ArmNames(e.Arms)[b*e.Arms/Buckets]
@@ -72,6 +70,17 @@ func (c *Config) Evaluate(unit string) Result {
 		})
 	}
 	return res
+}
+
+// layerSalt looks a layer up by name. A config has a handful of layers, so a
+// scan is cheaper than building a map on every call.
+func (c *Config) layerSalt(name string) string {
+	for i := range c.Layers {
+		if c.Layers[i].Name == name {
+			return c.Layers[i].Salt
+		}
+	}
+	return ""
 }
 
 // behaviourFor is the whole serving rule of the lifecycle:

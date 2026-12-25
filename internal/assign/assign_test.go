@@ -280,3 +280,13 @@ func BenchmarkEvaluate(b *testing.B) {
 		_ = c.Evaluate(us[i&1023])
 	}
 }
+
+// The allocation-free arm hash must hash exactly the bytes the joined salt
+// did, or every running experiment would re-deal its units on upgrade.
+func TestArmBucketMatchesJoinedSalt(t *testing.T) {
+	for _, u := range units(2000) {
+		if armBucket("l1", "sx", u) != Bucket("l1/sx", u) {
+			t.Fatalf("unit %s: armBucket differs from Bucket of the joined salt", u)
+		}
+	}
+}
