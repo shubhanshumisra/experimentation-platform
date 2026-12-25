@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -18,9 +19,11 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/shubhanshumishra/n13-experimentation-platform/internal/admin"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/analysis"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/api"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/assign"
+	"github.com/shubhanshumishra/n13-experimentation-platform/internal/auth"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/configstore"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/exposure"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/plot"
@@ -53,29 +56,33 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: expctl <command> [flags]
-  serve     run the HTTP API (assign, exposure, metric, config, results)
+  serve     run the HTTP API (assign, exposure, metric, results, admin)
   simulate  run n A/A + A/B simulations, write results/*.json and PNGs
   demo      load a synthetic experiment into ClickHouse and analyse it there
   assign    evaluate a unit against a config file`)
 	os.Exit(2)
 }
 
-// defaultConfig is the config `serve` starts with: two layers, a 5% holdout.
+// defaultConfig is the config `serve` starts with: two layers, a 5% universal
+// control, and three running experiments. ob_profession_q shows a ramp in
+// progress: of its four arms only A gets the new question so far.
 func defaultConfig() *assign.Config {
+	exp := func(key, layer, salt string, serve ...string) assign.Experiment {
+		e := assign.Experiment{Key: key, Layer: layer, Status: assign.StatusRunning, Salt: salt,
+			Arms: len(serve), Serve: map[string]string{}, Baseline: serve[0], Revision: 2}
+		for i, b := range serve {
+			e.Serve[assign.ArmNames(len(serve))[i]] = b
+		}
+		return e
+	}
 	return &assign.Config{
 		Version: 1,
 		Holdout: assign.Holdout{Salt: "uc-2026", Bps: 500},
 		Layers:  []assign.Layer{{Name: "onboarding", Salt: "ob-l1"}, {Name: "pricing", Salt: "pr-l1"}},
 		Experiments: []assign.Experiment{
-			{Key: "ob_character_intro", Layer: "onboarding", Status: assign.StatusRunning, Salt: "s1",
-				Ranges:   []assign.Range{{Lo: 0, Hi: 5000}},
-				Variants: []assign.Variant{{Name: "control", Weight: 1}, {Name: "A", Weight: 1}}},
-			{Key: "ob_profession_q", Layer: "onboarding", Status: assign.StatusRunning, Salt: "s2",
-				Ranges:   []assign.Range{{Lo: 5000, Hi: 10000}},
-				Variants: []assign.Variant{{Name: "control", Weight: 1}, {Name: "A", Weight: 1}, {Name: "B", Weight: 1}}},
-			{Key: "monthly_price", Layer: "pricing", Status: assign.StatusRunning, Salt: "s3",
-				Ranges:   []assign.Range{{Lo: 0, Hi: 10000}},
-				Variants: []assign.Variant{{Name: "control", Weight: 2}, {Name: "p399", Weight: 1}, {Name: "p499", Weight: 1}}},
+			exp("ob_character_intro", "onboarding", "s1", "no_intro", "character_intro"),
+			exp("ob_profession_q", "onboarding", "s2", "no_question", "profession_question", "no_question", "no_question"),
+			exp("monthly_price", "pricing", "s3", "p299", "p399", "p499", "p299"),
 		},
 	}
 }
@@ -126,6 +133,9 @@ func serve(args []string) error {
 	poll := fs.Duration("poll", 3*time.Second, "config poll interval: the worst-case delay for a change when pub/sub fails")
 	jitter := fs.Duration("jitter", time.Second, "max random delay before a pub/sub-triggered config read (spreads the load on the store)")
 	cfgPath := fs.String("config", "", "initial config JSON (default: built-in demo config); with -mongo it only seeds an empty store")
+	adminOn := fs.Bool("admin", true, "serve the admin API (/admin/...); run serving-only instances with -admin=false")
+	authMode := fs.String("auth", "tokens", "admin API authentication: gateway (trust the scopes Apigee forwards) or tokens (-auth-tokens file)")
+	tokensPath := fs.String("auth-tokens", "", "JSON file of bearer token -> {client, role} for -auth tokens (see examples/dev-tokens.json)")
 	_ = fs.Parse(args)
 	// Cloud Run (and similar platforms) set PORT; it wins unless -addr was given.
 	if p := os.Getenv("PORT"); p != "" && !flagSet(fs, "addr") {
@@ -169,7 +179,13 @@ func serve(args []string) error {
 	logger := exposure.NewLogger(sink, exposure.LoggerOptions{})
 	defer logger.Close()
 
-	srv := &api.Server{Client: client, Publisher: assign.NewPublisher(store, bus), Logger: logger, Store: rstore}
+	srv := &api.Server{Client: client, Logger: logger, Store: rstore}
+	if *adminOn {
+		if srv.Auth, err = openAuth(*authMode, *tokensPath); err != nil {
+			return err
+		}
+		srv.Admin = &admin.Service{Store: store, Publisher: assign.NewPublisher(nil, bus)}
+	}
 	hs := &http.Server{Addr: *addr, Handler: srv.Handler()}
 	go func() {
 		<-ctx.Done()
@@ -186,10 +202,31 @@ func serve(args []string) error {
 	return nil
 }
 
-// openConfigStore returns the config Source and Store. With a Mongo URI every
-// instance shares one store, seeded with cfg by whichever instance finds it
-// empty first; otherwise the store lives in this process only.
-func openConfigStore(ctx context.Context, uri, db string, cfg *assign.Config) (assign.Source, assign.Store, string, func(), error) {
+// openAuth picks how the admin API identifies callers.
+func openAuth(mode, tokensPath string) (auth.Authenticator, error) {
+	switch mode {
+	case "gateway":
+		slog.Info("admin API trusts the scopes forwarded by Apigee; the backend must not be reachable any other way")
+		return auth.Gateway{}, nil
+	case "tokens":
+		if tokensPath == "" {
+			return nil, errors.New("the admin API needs -auth-tokens FILE, -auth gateway, or -admin=false")
+		}
+		t, err := auth.LoadTokens(tokensPath)
+		if err != nil {
+			return nil, err
+		}
+		slog.Info("admin API uses local bearer tokens", "file", tokensPath, "tokens", len(t))
+		return t, nil
+	}
+	return nil, fmt.Errorf("-auth must be gateway or tokens, not %q", mode)
+}
+
+// openConfigStore returns the config Source and the store the admin API
+// writes to. With a Mongo URI every instance shares one store, seeded with
+// cfg by whichever instance finds it empty first; otherwise the store lives in
+// this process only.
+func openConfigStore(ctx context.Context, uri, db string, cfg *assign.Config) (assign.Source, assign.ChangeStore, string, func(), error) {
 	if uri == "" {
 		m := assign.NewMemoryStore(cfg)
 		return m, m, "memory", func() {}, nil
@@ -219,7 +256,6 @@ func simulate(args []string) error {
 	users := fs.Int("users", d.Users, "users per experiment (both arms)")
 	peek := fs.Int("peek", d.PeekEvery, "peek every k users")
 	effect := fs.Float64("effect", 0.3, "true lift for the power scenario")
-	tau := fs.Float64("tau", d.Tau, "mSPRT mixing scale")
 	seed := fs.Uint64("seed", d.Seed, "rng seed")
 	out := fs.String("out", "results", "output directory")
 	_ = fs.Parse(args)
@@ -227,7 +263,7 @@ func simulate(args []string) error {
 		return err
 	}
 	p := d
-	p.Experiments, p.Users, p.PeekEvery, p.Tau, p.Seed = *n, *users, *peek, *tau, *seed
+	p.Experiments, p.Users, p.PeekEvery, p.Seed = *n, *users, *peek, *seed
 
 	t0 := time.Now()
 	p.Effect = 0
@@ -240,16 +276,11 @@ func simulate(args []string) error {
 
 	fmt.Printf("A/A  n=%d users=%d peeks=%d  (%.1fs)\n", aa.Params.Experiments, aa.Params.Users, len(aa.PeekN), tAA.Seconds())
 	printRates(aa)
-	fmt.Printf("  SRM alarms (p<%.3f): %d / %d\n", 0.001, aa.SRMAlarms, aa.Params.Experiments)
 	fmt.Printf("  CUPED variance reduction: %.1f%% (pre/post corr %.3f); SE %.4f -> %.4f\n",
 		100*aa.CUPEDVarianceReduction, aa.PrePostCorrelation, aa.MeanSE, aa.MeanSECUPED)
 	fmt.Printf("A/B  effect=%.2f  (%.1fs)\n", ab.Params.Effect, tAB.Seconds())
 	printRates(ab)
-	fmt.Printf("  mSPRT mean stop at %.0f%% of horizon when it rejected\n", 100*ab.MSPRTMeanStopFrac)
 
-	aaTraj := aa.Trajectories
-	aa.Trajectories = nil
-	ab.Trajectories = nil
 	if err := writeJSON(filepath.Join(*out, "simulation.json"), map[string]any{
 		"generatedAt": time.Now().Format(time.RFC3339),
 		"aa":          aa, "ab": ab,
@@ -257,7 +288,6 @@ func simulate(args []string) error {
 	}); err != nil {
 		return err
 	}
-	aa.Trajectories = aaTraj
 	files, err := plot.All(*out, aa, ab)
 	if err != nil {
 		return err
@@ -270,11 +300,9 @@ func printRates(r sim.Report) {
 	row := func(name string, x sim.Rate) {
 		fmt.Printf("  %-22s %6.3f  [%.3f, %.3f]  (%d/%d)\n", name, x.Rate, x.CILow, x.CIHigh, x.Rejections, x.Trials)
 	}
-	row("fixed, no peeking", r.FixedFinal)
-	row("fixed, peeking", r.FixedPeeking)
-	row("mSPRT, peeking", r.MSPRT)
-	row("CUPED fixed", r.CUPEDFixed)
-	row("CUPED mSPRT", r.CUPEDMSPRT)
+	row("fixed, read once", r.FixedFinal)
+	row("fixed, stop at first p<a", r.FixedPeeking)
+	row("CUPED, read once", r.CUPEDFixed)
 }
 
 func writeJSON(path string, v any) error {
@@ -314,21 +342,21 @@ func demo(args []string) error {
 	for i := 0; i < *users; i++ {
 		unit := fmt.Sprintf("user-%06d", i)
 		a, ok := cfg.Assign("ob_character_intro", unit)
-		if !ok {
-			continue // holdout or other half of the layer
+		if !ok || !a.Tracked {
+			continue // universal control: not part of the comparison
 		}
 		exposed++
 		trait := rng.NormFloat64() * p.SigmaUser
 		pre := p.Mu + trait + rng.NormFloat64()*p.SigmaNoise
 		post := p.Mu + trait + rng.NormFloat64()*p.SigmaNoise
 		lat := 300 + rng.NormFloat64()*40
-		if a.Variant == "A" {
+		if a.Arm == "A" {
 			post += *effect
 			lat += 5
 		}
 		expTS := base.Add(time.Duration(i) * time.Second)
 		logger.LogMetric(exposure.Metric{Unit: unit, Metric: "lessons", Value: pre, TS: expTS.Add(-24 * time.Hour)})
-		logger.LogExposure(exposure.Exposure{Unit: unit, Exp: a.Experiment, Variant: a.Variant, Layer: a.Layer, TS: expTS})
+		logger.LogExposure(exposure.Exposure{Unit: unit, Exp: a.Experiment, Variant: a.Arm, Layer: a.Layer, TS: expTS})
 		logger.LogMetric(exposure.Metric{Unit: unit, Metric: "lessons", Value: post, TS: expTS.Add(time.Hour)})
 		logger.LogMetric(exposure.Metric{Unit: unit, Metric: "latency_ms", Value: lat, TS: expTS.Add(time.Minute)})
 	}
@@ -339,7 +367,7 @@ func demo(args []string) error {
 
 	t1 := time.Now()
 	res, err := analysis.Analyze(ctx, c, cfg, analysis.Request{
-		Experiment: "ob_character_intro", Metric: "lessons", Tau: 0.2,
+		Experiment: "ob_character_intro", Metric: "lessons", PlannedN: 9000,
 		Guardrails: []analysis.GuardrailSpec{{Metric: "latency_ms", Margin: 10, HigherIsBetter: false}},
 	})
 	if err != nil {

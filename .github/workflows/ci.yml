@@ -2,6 +2,7 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   go:
@@ -40,3 +41,34 @@ jobs:
       - name: OpenAPI lint
         working-directory: gateway
         run: npx --yes @redocly/cli lint openapi/experimentation-api.yaml
+
+  # Regenerates results/ (simulation and the ClickHouse demo) on a clean
+  # Linux runner; download the "results" artifact to update the repo.
+  results:
+    runs-on: ubuntu-latest
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:24.8
+        ports: ["19000:9000", "18123:8123"]
+        env:
+          CLICKHOUSE_PASSWORD: spo26
+        options: >-
+          --health-cmd "clickhouse-client --password spo26 -q 'SELECT 1'"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      CLICKHOUSE_PASSWORD: spo26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go build -o bin/expctl ./cmd/expctl
+      - run: ./bin/expctl simulate -n 5000 -users 4000 -peek 200 -effect 0.3 -seed 42 -out results
+      - run: ./bin/expctl simulate -n 5000 -users 4000 -peek 200 -effect 0.3 -seed 1042 -out results/seed1042
+      - run: ./bin/expctl simulate -n 5000 -users 4000 -peek 200 -effect 0.3 -seed 2042 -out results/seed2042
+      - run: ./bin/expctl simulate -n 5000 -users 8000 -peek 200 -effect 0.3 -seed 42 -out results/horizon8000
+      - run: ./bin/expctl demo -clickhouse 127.0.0.1:19000 -users 40000 -out results/clickhouse_demo.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: results
+          path: results/

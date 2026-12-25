@@ -9,12 +9,13 @@
       <Condition>verifyapikey.VA-VerifyKey.failed = true</Condition>
       <Step><Name>AM-Error401Key</Name></Step>
     </FaultRule>
+    <!-- Only the OA-Verify* (VerifyAccessToken) policies raise InsufficientScope. -->
     <FaultRule name="insufficient-scope">
-      <Condition>(oauthV2.OA-VerifyConfigWrite.failed = true) and (fault.name = "InsufficientScope")</Condition>
+      <Condition>fault.name = "InsufficientScope"</Condition>
       <Step><Name>AM-Error403Scope</Name></Step>
     </FaultRule>
     <FaultRule name="invalid-token">
-      <Condition>oauthV2.OA-VerifyConfigWrite.failed = true</Condition>
+      <Condition>(oauthV2.OA-VerifyRead.failed = true) or (oauthV2.OA-VerifyWrite.failed = true) or (oauthV2.OA-VerifyStart.failed = true) or (oauthV2.OA-VerifyArms.failed = true) or (oauthV2.OA-VerifyScale.failed = true) or (oauthV2.OA-VerifyKill.failed = true)</Condition>
       <Step><Name>AM-Error401Token</Name></Step>
     </FaultRule>
     <FaultRule name="spike-arrest">
@@ -80,11 +81,105 @@
       <Request/>
       <Response/>
     </Flow>
-    <Flow name="putConfig">
-      <Description>Publishing a config needs a bearer token with the config.write scope.</Description>
-      <Condition>(proxy.pathsuffix MatchesPath "/config") and (request.verb = "PUT")</Condition>
+    <!-- Admin (control-plane) API. Each flow needs one OAuth scope; the roles that
+         grant them are API products (scripts/3-setup-products.ps1). The backend
+         checks the same scope again from X-Scopes. Specific paths come first. -->
+    <Flow name="adminHistory">
+      <Description>Change history of one experiment: experiments.read.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/admin/experiments/*/history") and (request.verb = "GET")</Condition>
       <Request>
-        <Step><Name>OA-VerifyConfigWrite</Name></Step>
+        <Step><Name>OA-VerifyRead</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="adminCancel">
+      <Description>Cancel a ready experiment: experiments.write.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/admin/experiments/*/cancel") and (request.verb = "POST")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyWrite</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="adminStart">
+      <Description>Start: the first moment users are affected, experiments.start (lifecycle_admin only).</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/admin/experiments/*/start") and (request.verb = "POST")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyStart</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="adminArms">
+      <Description>Change an arm's behaviour, pause, resume, reshuffle: experiments.arms.</Description>
+      <Condition>((proxy.pathsuffix MatchesPath "/admin/experiments/*/arms") or (proxy.pathsuffix MatchesPath "/admin/experiments/*/pause") or (proxy.pathsuffix MatchesPath "/admin/experiments/*/resume") or (proxy.pathsuffix MatchesPath "/admin/experiments/*/reshuffle")) and (request.verb = "POST")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyArms</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="adminScale">
+      <Description>Scale or graduate: experiments.scale.</Description>
+      <Condition>((proxy.pathsuffix MatchesPath "/admin/experiments/*/scale") or (proxy.pathsuffix MatchesPath "/admin/experiments/*/graduate")) and (request.verb = "POST")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyScale</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="adminKill">
+      <Description>Kill (always back to the original baseline): experiments.kill.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/admin/experiments/*/kill") and (request.verb = "POST")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyKill</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="adminGetExperiment">
+      <Description>One experiment: experiments.read.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/admin/experiments/*") and (request.verb = "GET")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyRead</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="adminEditExperiment">
+      <Description>Edit a ready experiment: experiments.write.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/admin/experiments/*") and (request.verb = "PUT")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyWrite</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="adminListExperiments">
+      <Description>List experiments: experiments.read.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/admin/experiments") and (request.verb = "GET")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyRead</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
+        <Step><Name>AM-StripAuthorization</Name></Step>
+      </Request>
+      <Response/>
+    </Flow>
+    <Flow name="adminRegister">
+      <Description>Register an experiment: experiments.write.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/admin/experiments") and (request.verb = "POST")</Condition>
+      <Request>
+        <Step><Name>OA-VerifyWrite</Name></Step>
+        <Step><Name>AM-ForwardScopes</Name></Step>
         <Step><Name>AM-StripAuthorization</Name></Step>
       </Request>
       <Response/>

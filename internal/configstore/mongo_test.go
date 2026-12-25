@@ -40,12 +40,10 @@ func demoConfig() *assign.Config {
 		Holdout: assign.Holdout{Salt: "uc", Bps: 500},
 		Layers:  []assign.Layer{{Name: "onboarding", Salt: "ob"}, {Name: "pricing", Salt: "pr"}},
 		Experiments: []assign.Experiment{
-			{Key: "e1", Layer: "onboarding", Status: assign.StatusRunning, Salt: "s1",
-				Ranges:   []assign.Range{{Lo: 0, Hi: 5000}},
-				Variants: []assign.Variant{{Name: "control", Weight: 1}, {Name: "A", Weight: 1}}},
-			{Key: "price", Layer: "pricing", Status: assign.StatusRunning, Salt: "s3",
-				Ranges:   []assign.Range{{Lo: 0, Hi: 10000}},
-				Variants: []assign.Variant{{Name: "control", Weight: 2}, {Name: "p399", Weight: 1}, {Name: "p499", Weight: 1}}},
+			{Key: "e1", Layer: "onboarding", Status: assign.StatusRunning, Salt: "s1", Arms: 2,
+				Serve: map[string]string{"control": "old", "A": "new"}, Baseline: "old", Revision: 1},
+			{Key: "price", Layer: "pricing", Status: assign.StatusRunning, Salt: "s3", Arms: 4,
+				Serve: map[string]string{"control": "p299", "A": "p399", "B": "p499", "C": "p299"}, Baseline: "p299", Revision: 1},
 		},
 	}
 }
@@ -193,7 +191,7 @@ func TestMongoTwoInstancesConverge(t *testing.T) {
 
 	// Push path: publish through "server A".
 	next := demoConfig()
-	next.Experiments[0].Status = assign.StatusStopped
+	next.Experiments[0].Status = assign.StatusKilled
 	if _, err := assign.NewPublisher(m, bus).Publish(ctx, next); err != nil {
 		t.Fatal(err)
 	}
@@ -235,6 +233,97 @@ func sameAnswers(t *testing.T, a, b *assign.Client) {
 		u := fmt.Sprintf("user_%d", i)
 		if ra, rb := a.Evaluate(u), b.Evaluate(u); !reflect.DeepEqual(ra, rb) {
 			t.Fatalf("instances disagree for %s: %+v vs %+v", u, ra, rb)
+		}
+	}
+}
+
+func change(exp string, act assign.Action, key string) assign.Change {
+	return assign.Change{Experiment: exp, Action: act, Actor: "panel-admin", Reason: "test",
+		IdempotencyKey: key, At: time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)}
+}
+
+func TestMongoChangesAndHistory(t *testing.T) {
+	m := openTest(t)
+	ctx := context.Background()
+	if _, err := m.Seed(ctx, demoConfig()); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := m.Fetch(ctx)
+	next := cfg.Clone()
+	next.Version = 2
+	before := next.Experiments[0].Clone()
+	next.Experiments[0].Status, next.Experiments[0].Revision = assign.StatusPaused, 2
+	after := next.Experiments[0].Clone()
+	ch := change("e1", assign.ActPause, "")
+	ch.Before, ch.After = &before, &after
+	if _, err := m.SaveChange(ctx, next, ch); err != nil {
+		t.Fatal(err)
+	}
+	// Same version again: conflict.
+	if _, err := m.SaveChange(ctx, next, change("e1", assign.ActResume, "")); !errors.Is(err, assign.ErrVersionConflict) {
+		t.Fatalf("duplicate version: %v", err)
+	}
+	got, _ := m.Fetch(ctx)
+	if got.Version != 2 || got.Experiments[0].Status != assign.StatusPaused {
+		t.Fatalf("fetched %+v", got)
+	}
+	h, err := m.History(ctx, "e1")
+	if err != nil || len(h) != 1 {
+		t.Fatalf("history %+v %v", h, err)
+	}
+	if h[0].Version != 2 || h[0].Action != assign.ActPause || h[0].Actor != "panel-admin" ||
+		h[0].Before.Status != assign.StatusRunning || h[0].After.Status != assign.StatusPaused ||
+		!h[0].At.Equal(ch.At) || !reflect.DeepEqual(h[0].After.Serve, after.Serve) {
+		t.Fatalf("history entry %+v", h[0])
+	}
+	if h, _ := m.History(ctx, "price"); len(h) != 0 {
+		t.Fatalf("price has no changes: %+v", h)
+	}
+}
+
+// The unique idempotency index stops two concurrent copies of one request
+// from both being saved, even under different versions.
+func TestMongoIdempotencyKeyIsUnique(t *testing.T) {
+	m := openTest(t)
+	ctx := context.Background()
+	if _, err := m.Seed(ctx, demoConfig()); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := m.Fetch(ctx)
+	for _, step := range []struct {
+		v       int64
+		wantErr bool
+	}{{2, false}, {3, true}} {
+		v, wantErr := step.v, step.wantErr
+		next := cfg.Clone()
+		next.Version = v
+		a := next.Experiments[0]
+		ch := change("e1", assign.ActPause, "click-1")
+		ch.After = &a
+		_, err := m.SaveChange(ctx, next, ch)
+		if wantErr != errors.Is(err, assign.ErrVersionConflict) {
+			t.Fatalf("version %d with a used key: err %v", v, err)
+		}
+		if err != nil && !wantErr {
+			t.Fatal(err)
+		}
+	}
+	found, err := m.FindChange(ctx, "click-1")
+	if err != nil || found == nil || found.Version != 2 {
+		t.Fatalf("FindChange %+v %v", found, err)
+	}
+	if missing, err := m.FindChange(ctx, "nope"); missing != nil || err != nil {
+		t.Fatalf("FindChange(nope) = %+v %v", missing, err)
+	}
+	// Changes without a key are not caught by the unique index.
+	for v := int64(3); v <= 4; v++ {
+		next := cfg.Clone()
+		next.Version = v
+		a := next.Experiments[0]
+		ch := change("e1", assign.ActPause, "")
+		ch.After = &a
+		if _, err := m.SaveChange(ctx, next, ch); err != nil {
+			t.Fatalf("keyless change v%d: %v", v, err)
 		}
 	}
 }

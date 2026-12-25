@@ -25,8 +25,8 @@ bench:
 
 ## Reproduce results/: 5000 A/A + 5000 A/B experiments at two horizons (~20 s).
 simulate: build
-	./bin/expctl simulate -n 5000 -users 4000 -peek 200 -effect 0.3 -tau 0.3 -seed 42 -out results
-	./bin/expctl simulate -n 5000 -users 8000 -peek 200 -effect 0.3 -tau 0.3 -seed 42 -out results/horizon8000
+	./bin/expctl simulate -n 5000 -users 4000 -peek 200 -effect 0.3 -seed 42 -out results
+	./bin/expctl simulate -n 5000 -users 8000 -peek 200 -effect 0.3 -seed 42 -out results/horizon8000
 
 ## Load a synthetic experiment into ClickHouse through the batched logger and analyse it there.
 demo: build clickhouse-up
@@ -41,7 +41,7 @@ clickhouse-down:
 	docker stop $(CH_CONTAINER)
 
 serve: build
-	./bin/expctl serve -addr :8089 -clickhouse 127.0.0.1:19000 -redis 127.0.0.1:6379
+	./bin/expctl serve -addr :8089 -clickhouse 127.0.0.1:19000 -redis 127.0.0.1:6379 -auth-tokens examples/dev-tokens.json
 
 clean:
 	$(RM) -r bin

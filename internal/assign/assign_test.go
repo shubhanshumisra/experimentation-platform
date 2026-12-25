@@ -41,150 +41,169 @@ func TestBucketDeterministicAndUniform(t *testing.T) {
 	}
 }
 
+func testExp(key, layer, salt string, status Status, serve ...string) Experiment {
+	e := Experiment{Key: key, Layer: layer, Status: status, Salt: salt, Arms: len(serve),
+		Serve: map[string]string{}, Baseline: serve[0], Revision: 1}
+	for i, b := range serve {
+		e.Serve[ArmNames(len(serve))[i]] = b
+	}
+	return e
+}
+
+// cfg2layers: a 10% universal control, two four-arm experiments in one layer,
+// a two-arm one in another, and one that is still ready.
 func cfg2layers() *Config {
 	return &Config{
 		Version: 1,
 		Holdout: Holdout{Salt: "uc", Bps: 1000},
 		Layers:  []Layer{{Name: "L1", Salt: "l1"}, {Name: "L2", Salt: "l2"}},
 		Experiments: []Experiment{
-			{Key: "x", Layer: "L1", Status: StatusRunning, Salt: "sx", Ranges: []Range{{0, 5000}},
-				Variants: []Variant{{"control", 1}, {"A", 1}}},
-			{Key: "y", Layer: "L1", Status: StatusRunning, Salt: "sy", Ranges: []Range{{5000, 10000}},
-				Variants: []Variant{{"control", 1}, {"A", 1}}},
-			{Key: "z", Layer: "L2", Status: StatusRunning, Salt: "sz", Ranges: []Range{{0, 5000}},
-				Variants: []Variant{{"control", 2}, {"A", 1}, {"B", 1}}},
-			{Key: "off", Layer: "L2", Status: StatusDraft, Salt: "so", Ranges: []Range{{0, 10000}},
-				Variants: []Variant{{"control", 1}, {"A", 1}}},
+			testExp("x", "L1", "sx", StatusRunning, "old", "new", "old", "old"),
+			testExp("y", "L1", "sy", StatusRunning, "old", "new", "new", "old"),
+			testExp("z", "L2", "sz", StatusRunning, "old", "new"),
+			testExp("off", "L2", "so", StatusReady, "old", "new"),
 		},
 	}
 }
 
-func TestLayersHoldoutAndOrthogonality(t *testing.T) {
+func TestArmsSplitEquallyOutsideHoldout(t *testing.T) {
 	c := cfg2layers()
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	const n = 100_000
-	var holdout, inX, inY, inZ, inXZ, offCount int
+	holdout := 0
+	arms := map[string]map[string]int{"x": {}, "z": {}}
 	for _, u := range units(n) {
 		r := c.Evaluate(u)
 		if r.InHoldout {
 			holdout++
-			if len(r.Assignments) != 0 {
-				t.Fatal("holdout unit was assigned")
-			}
-			continue
 		}
-		x, y, z := false, false, false
+		if len(r.Assignments) != 3 {
+			t.Fatalf("%s: want 3 live experiments, got %d (ready ones must not answer)", u, len(r.Assignments))
+		}
 		for _, a := range r.Assignments {
-			switch a.Experiment {
-			case "x":
-				x = true
-			case "y":
-				y = true
-			case "z":
-				z = true
-			case "off":
-				offCount++
+			if r.InHoldout != (a.Arm == ArmHoldout) {
+				t.Fatalf("%s: holdout %v but arm %q", u, r.InHoldout, a.Arm)
+			}
+			if a.Tracked == r.InHoldout {
+				t.Fatalf("%s: tracked must be exactly the non-holdout units of a running experiment", u)
+			}
+			if m := arms[a.Experiment]; m != nil {
+				m[a.Arm]++
 			}
 		}
-		if x && y {
-			t.Fatal("unit in two experiments of the same layer")
-		}
-		if x {
-			inX++
-		}
-		if y {
-			inY++
-		}
-		if z {
-			inZ++
-		}
-		if x && z {
-			inXZ++
+	}
+	near := func(name string, got, want float64) {
+		t.Helper()
+		if math.Abs(got-want) > 0.01 {
+			t.Errorf("%s: %.4f, want %.4f", name, got, want)
 		}
 	}
-	if offCount != 0 {
-		t.Fatal("draft experiment assigned units")
+	near("holdout share", float64(holdout)/n, 0.10)
+	inArms := float64(n - holdout)
+	for _, a := range ArmNames(4) {
+		near("x arm "+a, float64(arms["x"][a])/inArms, 0.25)
 	}
-	near := func(name string, got, want float64, tol float64) {
-		if math.Abs(got-want) > tol {
-			t.Errorf("%s: got %.4f want %.4f", name, got, want)
-		}
+	for _, a := range ArmNames(2) {
+		near("z arm "+a, float64(arms["z"][a])/inArms, 0.50)
 	}
-	near("holdout share", float64(holdout)/n, 0.10, 0.005)
-	exposed := float64(n - holdout)
-	near("x share", float64(inX)/exposed, 0.5, 0.01)
-	near("y share", float64(inY)/exposed, 0.5, 0.01)
-	near("z share", float64(inZ)/exposed, 0.5, 0.01)
-	// orthogonal layers: P(x and z) = P(x) P(z)
-	near("x&z share", float64(inXZ)/exposed, 0.25, 0.01)
 }
 
-func TestVariantWeightsAndRampStability(t *testing.T) {
+// Experiments in the same layer use their own salts, so their arms are
+// independent: x's arm A holds the same share of y's arm A as everyone does.
+func TestExperimentsAreIndependent(t *testing.T) {
 	c := cfg2layers()
-	counts := map[string]int{}
+	var inXA, inBoth, tested int
 	for _, u := range units(100_000) {
-		if a, ok := c.Assign("z", u); ok {
-			counts[a.Variant]++
-		}
-	}
-	tot := float64(counts["control"] + counts["A"] + counts["B"])
-	for v, want := range map[string]float64{"control": 0.5, "A": 0.25, "B": 0.25} {
-		if got := float64(counts[v]) / tot; math.Abs(got-want) > 0.01 {
-			t.Errorf("variant %s share %.3f want %.2f", v, got, want)
-		}
-	}
-	// Ramp x from 10% to 50% of its layer: everyone assigned before keeps their arm.
-	small := cfg2layers()
-	small.Experiments[0].Ranges = []Range{{0, 1000}}
-	kept, moved := 0, 0
-	for _, u := range units(50_000) {
-		a1, ok := small.Assign("x", u)
-		if !ok {
+		x, _ := c.Assign("x", u)
+		y, _ := c.Assign("y", u)
+		if x.Arm == ArmHoldout {
 			continue
 		}
-		a2, ok := c.Assign("x", u)
-		if !ok {
-			t.Fatal("ramp-up dropped a unit")
-		}
-		if a1.Variant == a2.Variant {
-			kept++
-		} else {
-			moved++
+		tested++
+		if x.Arm == "A" {
+			inXA++
+			if y.Arm == "A" {
+				inBoth++
+			}
 		}
 	}
-	if moved != 0 || kept == 0 {
-		t.Fatalf("ramp changed arms: kept=%d moved=%d", kept, moved)
+	if share := float64(inBoth) / float64(inXA); math.Abs(share-0.25) > 0.015 {
+		t.Fatalf("share of x/A also in y/A = %.3f, want ~0.25 (independent)", share)
+	}
+}
+
+func TestServingRuleByStatus(t *testing.T) {
+	type want struct{ arm, holdout string }
+	cases := map[Status]want{
+		StatusRunning:   {"<arm>", "old"},
+		StatusPaused:    {"old", "old"},
+		StatusScaled:    {"new", "old"},
+		StatusGraduated: {"new", "new"},
+		StatusKilled:    {"old", "old"},
+	}
+	for st, w := range cases {
+		c := cfg2layers()
+		c.Experiments[0].Status, c.Experiments[0].Winner = st, "new"
+		for _, u := range units(2000) {
+			a, ok := c.Assign("x", u)
+			if !ok {
+				t.Fatalf("%s: no answer", st)
+			}
+			got := a.Behaviour
+			switch {
+			case a.Arm == ArmHoldout && got != w.holdout:
+				t.Fatalf("%s: holdout gets %q, want %q", st, got, w.holdout)
+			case a.Arm != ArmHoldout && w.arm == "<arm>" && got != c.Experiments[0].Serve[a.Arm]:
+				t.Fatalf("%s: arm %s gets %q", st, a.Arm, got)
+			case a.Arm != ArmHoldout && w.arm != "<arm>" && got != w.arm:
+				t.Fatalf("%s: arm %s gets %q, want %q", st, a.Arm, got, w.arm)
+			}
+			if a.Tracked != (st == StatusRunning && a.Arm != ArmHoldout) {
+				t.Fatalf("%s: tracked=%v for arm %s", st, a.Tracked, a.Arm)
+			}
+		}
+	}
+	c := cfg2layers()
+	c.Experiments[0].Status = StatusCancelled
+	if _, ok := c.Assign("x", "u1"); ok {
+		t.Fatal("cancelled experiment must not answer")
 	}
 }
 
 func TestValidate(t *testing.T) {
+	bad := map[string]func(c *Config){
+		"unknown layer":     func(c *Config) { c.Experiments[0].Layer = "nope" },
+		"three arms":        func(c *Config) { c.Experiments[0].Arms = 3 },
+		"missing arm":       func(c *Config) { delete(c.Experiments[0].Serve, "C") },
+		"empty behaviour":   func(c *Config) { c.Experiments[0].Serve["A"] = "" },
+		"scaled, no winner": func(c *Config) { c.Experiments[0].Status = StatusScaled },
+		"bad key":           func(c *Config) { c.Experiments[0].Key = "Has Space" },
+		"duplicate key":     func(c *Config) { c.Experiments[1].Key = "x" },
+		"unknown status":    func(c *Config) { c.Experiments[0].Status = "stopped" },
+	}
+	for name, mutate := range bad {
+		c := cfg2layers()
+		mutate(c)
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: not caught", name)
+		}
+	}
 	c := cfg2layers()
-	c.Experiments[1].Ranges = []Range{{4000, 10000}} // overlaps x
-	if err := c.Validate(); err == nil {
-		t.Fatal("overlap not caught")
-	}
-	c = cfg2layers()
-	c.Experiments[0].Layer = "nope"
-	if err := c.Validate(); err == nil {
-		t.Fatal("unknown layer not caught")
-	}
-	c = cfg2layers()
-	c.Experiments[0].Variants[0].Weight = 0
-	if err := c.Validate(); err == nil {
-		t.Fatal("zero weight not caught")
-	}
-	// stopped experiments may overlap running ones (they claim nothing)
-	c = cfg2layers()
-	c.Experiments[1].Ranges = []Range{{0, 10000}}
-	c.Experiments[1].Status = StatusStopped
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
 	b, _ := c.Marshal()
 	if _, err := Unmarshal(b); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCloneIsDeep(t *testing.T) {
+	c := cfg2layers()
+	d := c.Clone()
+	d.Experiments[0].Serve["A"] = "changed"
+	d.Layers[0].Salt = "changed"
+	if c.Experiments[0].Serve["A"] != "new" || c.Layers[0].Salt != "l1" {
+		t.Fatal("clone shares state with the original")
 	}
 }
 

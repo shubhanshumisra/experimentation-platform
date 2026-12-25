@@ -1,17 +1,24 @@
 openapi: 3.0.3
 info:
   title: Experimentation API (via Apigee X)
-  version: 1.0.0
+  version: 2.0.0
   description: |
-    Assignment, exposure/metric ingestion, config publishing and experiment
-    readouts for the experimentation platform, as exposed through the Apigee X
-    proxy `experimentation-v1`.
+    Assignment, exposure/metric ingestion, experiment readouts and the admin
+    (control-plane) API of the experimentation platform, as exposed through
+    the Apigee X proxy `experimentation-v1`.
 
     * Every call except `/healthz` needs an API key (`x-api-key` header) from an
-      Apigee developer app subscribed to an API product (`exp-free` or `exp-pro`).
-    * `PUT /config` additionally needs an OAuth 2.0 bearer token with the
-      `config.write` scope, obtained with the client-credentials grant from
-      `POST /v1/oauth/token` (proxy `experimentation-oauth`).
+      Apigee developer app subscribed to an API product.
+    * The admin API (`/admin/...`) also needs an OAuth 2.0 bearer token from
+      the client-credentials grant at `POST /v1/oauth/token` (proxy
+      `experimentation-oauth`). Each admin operation needs one scope. Roles
+      are API products granting a set of scopes:
+      `exp-admin-viewer` (experiments.read), `exp-admin-editor` (+ write),
+      `exp-admin-lifecycle` (+ start, arms, scale, kill). Apigee checks the
+      scope, then the backend checks it again.
+    * Every admin write needs a `reason` and, except register, the
+      experiment `revision` it was made against (a stale revision gets 409).
+      An optional `Idempotency-Key` header makes a retried request apply once.
     * The gateway adds rate limits: a per-second spike arrest and a per-minute
       quota whose size comes from the API product. Limits are reported as 429.
     * Gateway errors use the same `{"error": ...}` body as the backend.
@@ -26,11 +33,13 @@ servers:
         description: Apigee environment group hostname
 tags:
   - name: assignment
-    description: Which variant a unit gets
+    description: Which arm and behaviour a unit gets
   - name: ingestion
     description: Exposure and metric events
   - name: config
-    description: Versioned assignment config
+    description: Versioned assignment config (read-only; changes go through the admin API)
+  - name: admin
+    description: Experiment lifecycle, with role-based access through OAuth scopes
   - name: results
     description: Experiment readouts, one-shot or streamed
   - name: ops
@@ -55,7 +64,7 @@ paths:
   /assign:
     get:
       tags: [assignment]
-      summary: Assign a unit to every running experiment, or to one
+      summary: Answer every live experiment for a unit, or one
       operationId: assign
       parameters:
         - name: unit
@@ -66,7 +75,7 @@ paths:
         - name: exp
           in: query
           required: false
-          description: Only this experiment; 404 if the unit is not in it.
+          description: Only this experiment; 404 if it is unknown, ready or cancelled.
           schema: { type: string }
       responses:
         "200":
@@ -80,7 +89,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404":
-          description: The unit is not in the requested experiment
+          description: The experiment is unknown, ready or cancelled (the application uses its fallback)
           content:
             application/json:
               schema:
@@ -94,7 +103,7 @@ paths:
   /exposure:
     post:
       tags: [ingestion]
-      summary: Log that a variant actually affected a unit
+      summary: Log that a tracked assignment actually affected a unit
       operationId: logExposure
       requestBody:
         required: true
@@ -128,56 +137,401 @@ paths:
       operationId: getConfig
       responses:
         "200":
-          description: The config every SDK is serving
+          description: The config this instance is serving
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Config" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
-    put:
-      tags: [config]
-      summary: Publish a new config version (pushed to every SDK)
-      description: Version 0 means "next version". The config is stored in the shared config store and announced to every instance over pub/sub; instances that miss the announcement pick it up on their next poll. Needs API key and an OAuth token with `config.write`.
-      operationId: putConfig
+  /admin/experiments:
+    get:
+      tags: [admin]
+      summary: List experiments (latest stored definitions)
+      operationId: adminListExperiments
       security:
         - apiKey: []
-          oauth2: [config.write]
+          oauth2: [experiments.read]
+      responses:
+        "200":
+          description: Every experiment and the config version they belong to
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  configVersion: { type: integer, format: int64 }
+                  experiments:
+                    type: array
+                    items: { $ref: "#/components/schemas/Experiment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    post:
+      tags: [admin]
+      summary: Register an experiment (status ready; nobody is in it yet)
+      description: |
+        The first behaviour (control's) becomes the baseline: what universal
+        control gets until graduation, and what a kill rolls everyone back to.
+        Arms are dealt equally: 2 arms (control, A) or 4 (control, A, B, C).
+        To start small, register 4 arms and give the spare ones the baseline.
+      operationId: adminRegister
+      security:
+        - apiKey: []
+          oauth2: [experiments.write]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/Config" }
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
       responses:
-        "200":
-          description: Stored config with its assigned version
+        "201":
+          description: Registered
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Config" }
+              schema: { $ref: "#/components/schemas/ChangeOutcome" }
+        "200":
+          description: Replay of an earlier request with the same Idempotency-Key
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ChangeOutcome" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
-        "403":
-          description: Token lacks the config.write scope
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    get:
+      tags: [admin]
+      summary: One experiment
+      operationId: adminGetExperiment
+      security:
+        - apiKey: []
+          oauth2: [experiments.read]
+      responses:
+        "200":
+          description: The experiment
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Error" }
-        "409":
-          description: The requested version is not newer than the stored one (another publisher got there first); send version 0 to take the next version
+              schema: { $ref: "#/components/schemas/Experiment" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    put:
+      tags: [admin]
+      summary: Edit a ready experiment (layer, arms, behaviours, salt)
+      operationId: adminEditExperiment
+      security:
+        - apiKey: []
+          oauth2: [experiments.write]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/RegisterRequest"
+                - type: object
+                  required: [revision]
+                  properties:
+                    revision: { type: integer, format: int64 }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/history:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    get:
+      tags: [admin]
+      summary: Every change to an experiment, oldest first
+      description: Who, when, why, and the experiment before and after. Stored with the config version each change produced.
+      operationId: adminHistory
+      security:
+        - apiKey: []
+          oauth2: [experiments.read]
+      responses:
+        "200":
+          description: Change history
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Error" }
+              schema:
+                type: object
+                properties:
+                  experiment: { type: string }
+                  changes:
+                    type: array
+                    items: { $ref: "#/components/schemas/Change" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    post:
+      tags: [admin]
+      summary: Cancel a ready experiment
+      description: ready -> cancelled.
+      operationId: adminCancel
+      security:
+        - apiKey: []
+          oauth2: [experiments.write]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ActionRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/start:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    post:
+      tags: [admin]
+      summary: Start an experiment
+      description: ready -> running. Arms begin receiving their behaviours. Only the lifecycle_admin role has this scope.
+      operationId: adminStart
+      security:
+        - apiKey: []
+          oauth2: [experiments.start]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ActionRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/arms:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    post:
+      tags: [admin]
+      summary: Change what one treatment arm receives (ramping)
+      description: Running only. Nobody changes arm; the arm's units get the new behaviour. Control always serves the baseline and cannot be changed.
+      operationId: adminSetArm
+      security:
+        - apiKey: []
+          oauth2: [experiments.arms]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SetArmRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/pause:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    post:
+      tags: [admin]
+      summary: Pause: everyone gets the baseline
+      description: running -> paused. Arms and salt are kept, so resume restores the same groups.
+      operationId: adminPause
+      security:
+        - apiKey: []
+          oauth2: [experiments.arms]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ActionRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/resume:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    post:
+      tags: [admin]
+      summary: Resume a paused experiment
+      description: paused -> running.
+      operationId: adminResume
+      security:
+        - apiKey: []
+          oauth2: [experiments.arms]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ActionRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/reshuffle:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    post:
+      tags: [admin]
+      summary: Deal every unit to an arm again (new salt)
+      description: Running or paused. Results from before and after cannot be combined; the response carries a warning.
+      operationId: adminReshuffle
+      security:
+        - apiKey: []
+          oauth2: [experiments.arms]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ActionRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/scale:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    post:
+      tags: [admin]
+      summary: Scale: everyone but universal control gets the winner
+      description: running -> scaled. The winner must be a behaviour some arm receives now.
+      operationId: adminScale
+      security:
+        - apiKey: []
+          oauth2: [experiments.scale]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WinnerRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/graduate:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    post:
+      tags: [admin]
+      summary: Graduate: everyone gets the winner
+      description: scaled -> graduated (winner optional, must match), or running -> graduated in one step (winner required).
+      operationId: adminGraduate
+      security:
+        - apiKey: []
+          oauth2: [experiments.scale]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WinnerRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /admin/experiments/{key}/kill:
+    parameters:
+      - $ref: "#/components/parameters/ExperimentKey"
+    post:
+      tags: [admin]
+      summary: Kill: everyone goes back to the original baseline
+      description: running, paused or scaled -> killed. Always a true rollback, universal control included. Cannot be restarted.
+      operationId: adminKill
+      security:
+        - apiKey: []
+          oauth2: [experiments.kill]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ActionRequest" }
+      responses:
+        "200": { $ref: "#/components/responses/Changed" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/KeyReused" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
   /results/{exp}:
     get:
       tags: [results]
-      summary: Experiment readout (SRM, Welch, CUPED, mSPRT, guardrails)
+      summary: Experiment readout (per arm, CUPED effect with a 95% CI, guardrails)
       description: Cached at the gateway for a few seconds per (experiment, query).
       operationId: getResults
       parameters:
         - $ref: "#/components/parameters/Exp"
         - $ref: "#/components/parameters/Metric"
-        - $ref: "#/components/parameters/Control"
         - $ref: "#/components/parameters/Alpha"
-        - $ref: "#/components/parameters/Tau"
+        - $ref: "#/components/parameters/PlannedN"
         - $ref: "#/components/parameters/Guardrail"
       responses:
         "200":
@@ -201,14 +555,14 @@ paths:
         `id: <n>` / `event: readout` / `data: <Readout JSON>` (or `event: error`
         with `{"error": ...}` if one readout fails; the stream continues).
         The first frame is `retry: <interval ms>`. The stream ends after `max`
-        events or when the client disconnects. Not cached.
+        events or when the client disconnects. Not cached. Each readout
+        says whether the planned sample size has been reached (`final`).
       operationId: streamResults
       parameters:
         - $ref: "#/components/parameters/Exp"
         - $ref: "#/components/parameters/Metric"
-        - $ref: "#/components/parameters/Control"
         - $ref: "#/components/parameters/Alpha"
-        - $ref: "#/components/parameters/Tau"
+        - $ref: "#/components/parameters/PlannedN"
         - $ref: "#/components/parameters/Guardrail"
         - name: interval
           in: query
@@ -243,12 +597,17 @@ components:
       description: Consumer key of an Apigee developer app
     oauth2:
       type: oauth2
-      description: Client-credentials grant against the experimentation-oauth proxy
+      description: Client-credentials grant against the experimentation-oauth proxy. The scopes a token can carry are those of the app's API product (its role).
       flows:
         clientCredentials:
           tokenUrl: https://example.apigee.net/v1/oauth/token
           scopes:
-            config.write: Publish assignment configs
+            experiments.read: List experiments and read their history
+            experiments.write: Register, edit while ready, cancel
+            experiments.start: Start an experiment
+            experiments.arms: Change an arm's behaviour, pause, resume, reshuffle
+            experiments.scale: Scale and graduate
+            experiments.kill: Kill
   parameters:
     Exp:
       name: exp
@@ -256,26 +615,33 @@ components:
       required: true
       schema: { type: string }
       example: monthly_price
+    ExperimentKey:
+      name: key
+      in: path
+      required: true
+      schema: { type: string, pattern: "^[a-z0-9][a-z0-9_]{0,63}$" }
+      example: home_screen
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Any unique string per intended change. A repeat with the same key returns the first result (replayed true) instead of applying again; reusing it for a different change gets 422.
+      schema: { type: string, maxLength: 200 }
     Metric:
       name: metric
       in: query
       required: true
       schema: { type: string, minLength: 1 }
       example: lessons
-    Control:
-      name: control
-      in: query
-      description: "Control variant (default: the experiment's first variant)"
-      schema: { type: string }
     Alpha:
       name: alpha
       in: query
       schema: { type: number, default: 0.05, minimum: 0, maximum: 1 }
-    Tau:
-      name: tau
+    PlannedN:
+      name: plannedN
       in: query
-      description: mSPRT mixing scale (0 = automatic)
-      schema: { type: number, minimum: 0 }
+      description: Sample size per arm fixed before the start. The readout is final only once every arm reaches it.
+      schema: { type: integer, minimum: 2 }
     Guardrail:
       name: guardrail
       in: query
@@ -297,6 +663,36 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: The token lacks the scope this operation needs
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: No such experiment
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: The experiment changed since the given revision (currentRevision is returned), the action is not allowed from its status, or the key is taken
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - type: object
+                properties:
+                  currentRevision: { type: integer, format: int64 }
+    KeyReused:
+      description: The Idempotency-Key was already used for a different change
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Changed:
+      description: Applied (or replayed); the new config version is announced to every instance
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ChangeOutcome" }
     TooManyRequests:
       description: Spike arrest or quota exceeded (from the gateway)
       headers:
@@ -317,7 +713,11 @@ components:
       properties:
         experiment: { type: string }
         layer: { type: string }
-        variant: { type: string }
+        status: { $ref: "#/components/schemas/Status" }
+        arm: { type: string, enum: [control, A, B, C, holdout], description: "holdout = universal control" }
+        behaviour: { type: string, description: What the application should show now }
+        tracked: { type: boolean, description: Log an exposure only when true (running and not universal control) }
+        revision: { type: integer, format: int64 }
         bucket: { type: integer, minimum: 0, maximum: 9999 }
     AssignResult:
       type: object
@@ -335,7 +735,7 @@ components:
       properties:
         unit: { type: string, minLength: 1 }
         exp: { type: string, minLength: 1 }
-        variant: { type: string, minLength: 1 }
+        variant: { type: string, minLength: 1, description: The arm (control, A, B, C) }
         layer: { type: string }
         ts: { type: string, format: date-time }
     Metric:
@@ -346,11 +746,87 @@ components:
         metric: { type: string, minLength: 1 }
         value: { type: number }
         ts: { type: string, format: date-time }
+    Status:
+      type: string
+      enum: [ready, running, paused, scaled, graduated, killed, cancelled]
+    Experiment:
+      type: object
+      required: [key, layer, status, salt, arms, serve, baseline, revision]
+      properties:
+        key: { type: string }
+        layer: { type: string }
+        status: { $ref: "#/components/schemas/Status" }
+        salt: { type: string, description: Seeds the arm hash; a reshuffle changes it }
+        arms: { type: integer, enum: [2, 4] }
+        serve:
+          type: object
+          description: Arm -> behaviour while running
+          additionalProperties: { type: string }
+          example: { control: old, A: new, B: old, C: old }
+        baseline: { type: string, description: "Control's behaviour at registration" }
+        winner: { type: string }
+        revision: { type: integer, format: int64 }
+    RegisterRequest:
+      type: object
+      required: [key, layer, arms, serve, reason]
+      properties:
+        key: { type: string, pattern: "^[a-z0-9][a-z0-9_]{0,63}$" }
+        layer: { type: string }
+        arms: { type: integer, enum: [2, 4] }
+        serve:
+          type: object
+          description: One behaviour per arm; control's becomes the baseline
+          additionalProperties: { type: string }
+        salt: { type: string, description: "Optional; default <key>-r1" }
+        reason: { type: string, minLength: 1 }
+    ActionRequest:
+      type: object
+      required: [revision, reason]
+      properties:
+        revision: { type: integer, format: int64, description: The revision you are changing }
+        reason: { type: string, minLength: 1 }
+    SetArmRequest:
+      allOf:
+        - $ref: "#/components/schemas/ActionRequest"
+        - type: object
+          required: [arm, behaviour]
+          properties:
+            arm: { type: string, enum: [A, B, C] }
+            behaviour: { type: string, minLength: 1 }
+    WinnerRequest:
+      allOf:
+        - $ref: "#/components/schemas/ActionRequest"
+        - type: object
+          properties:
+            winner: { type: string, description: A behaviour some arm receives now }
+    Change:
+      type: object
+      properties:
+        version: { type: integer, format: int64, description: Config version this change produced }
+        experiment: { type: string }
+        action: { type: string, enum: [register, edit, cancel, start, set-arm, pause, resume, reshuffle, scale, graduate, kill] }
+        actor: { type: string, description: The Apigee app (client) that made the change }
+        reason: { type: string }
+        idempotencyKey: { type: string }
+        at: { type: string, format: date-time }
+        before: { $ref: "#/components/schemas/Experiment" }
+        after: { $ref: "#/components/schemas/Experiment" }
+    ChangeOutcome:
+      type: object
+      properties:
+        experiment: { $ref: "#/components/schemas/Experiment" }
+        configVersion: { type: integer, format: int64 }
+        change: { $ref: "#/components/schemas/Change" }
+        replayed: { type: boolean }
+        announced: { type: boolean, description: "false: saved, but the pub/sub message failed; instances catch up at their next poll" }
+        warnings:
+          type: array
+          items: { type: string }
     Config:
       type: object
       required: [layers, experiments]
       properties:
-        version: { type: integer, format: int64, description: "0 on PUT = next version" }
+        version: { type: integer, format: int64 }
         holdout:
           type: object
           properties:
@@ -366,28 +842,7 @@ components:
               salt: { type: string }
         experiments:
           type: array
-          items:
-            type: object
-            required: [key, layer, status, salt, ranges, variants]
-            properties:
-              key: { type: string }
-              layer: { type: string }
-              status: { type: string, enum: [draft, running, stopped] }
-              salt: { type: string }
-              ranges:
-                type: array
-                items:
-                  type: object
-                  properties:
-                    lo: { type: integer, minimum: 0, maximum: 10000 }
-                    hi: { type: integer, minimum: 0, maximum: 10000 }
-              variants:
-                type: array
-                items:
-                  type: object
-                  properties:
-                    name: { type: string }
-                    weight: { type: integer, minimum: 1 }
+          items: { $ref: "#/components/schemas/Experiment" }
     Welch:
       type: object
       properties:
@@ -398,38 +853,25 @@ components:
         p: { type: number }
         ciLow: { type: number }
         ciHigh: { type: number }
-    MSPRTStep:
-      type: object
-      properties:
-        diff: { type: number }
-        lambda: { type: number }
-        p: { type: number, description: Always-valid p-value }
-        ciLow: { type: number }
-        ciHigh: { type: number }
-        reject: { type: boolean }
     Readout:
       type: object
       properties:
         experiment: { type: string }
+        status: { $ref: "#/components/schemas/Status" }
         metric: { type: string }
-        control: { type: string }
         controlN: { type: integer }
         controlMean: { type: number }
-        srm:
-          type: object
-          properties:
-            observed: { type: object, additionalProperties: { type: integer } }
-            expected: { type: object, additionalProperties: { type: number } }
-            chiSq: { type: number }
-            df: { type: integer }
-            p: { type: number }
-            alarm: { type: boolean }
-        variants:
+        exposures: { type: object, additionalProperties: { type: integer } }
+        plannedN: { type: integer }
+        final: { type: boolean, description: Every arm has reached plannedN }
+        configVersion: { type: integer, format: int64 }
+        arms:
           type: array
           items:
             type: object
             properties:
-              variant: { type: string }
+              arm: { type: string }
+              behaviour: { type: string }
               n: { type: integer }
               mean: { type: number }
               welch: { $ref: "#/components/schemas/Welch" }
@@ -440,8 +882,7 @@ components:
                   varianceReduction: { type: number }
                   meanX: { type: number }
               cupedWelch: { $ref: "#/components/schemas/Welch" }
-              msprt: { $ref: "#/components/schemas/MSPRTStep" }
-              cupedMsprt: { $ref: "#/components/schemas/MSPRTStep" }
+              lift: { type: number, description: CUPED difference / control mean }
               guardrails:
                 type: array
                 items:

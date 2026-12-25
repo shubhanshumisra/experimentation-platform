@@ -16,6 +16,6 @@ if (-not $ok) { throw 'go build failed' }
 
 Write-Host '== free app over the spike rate'; & $exe -url "$base/assign?unit=load-1" -key $keys.'dashboard-free'.key -rps 20 -duration 20s -out (Join-Path $outDir 'free_spike.json')
 Write-Host 'waiting 65 s for the minute quota to reset'; Start-Sleep 65
-Write-Host '== pro app at the same rate'; & $exe -url "$base/assign?unit=load-2" -key $keys.'admin-pro'.key -rps 20 -duration 20s -out (Join-Path $outDir 'pro_spike.json')
+Write-Host '== pro app at the same rate'; & $exe -url "$base/assign?unit=load-2" -key $keys.'service-pro'.key -rps 20 -duration 20s -out (Join-Path $outDir 'pro_spike.json')
 Write-Host 'waiting 65 s for the minute quota to reset'; Start-Sleep 65
 Write-Host '== free app past its minute quota'; & $exe -url "$base/assign?unit=load-3" -key $keys.'dashboard-free'.key -rps 2 -duration 40s -out (Join-Path $outDir 'free_quota.json')

@@ -1,6 +1,12 @@
 // Package analysis turns raw exposure/metric rows into an experiment readout:
-// SRM first, then per-variant means, Welch and CUPED-adjusted Welch against
-// control, the always-valid mSPRT p-value, and guardrails.
+// per arm, the mean, the difference from control with a Welch 95% confidence
+// interval, the same with CUPED variance reduction, and guardrails.
+//
+// The test is fixed-horizon: it is valid when read once, at a sample size
+// planned before the start. Reading it repeatedly and stopping at the first
+// significant result inflates false positives (results/simulation.json
+// measures by how much), so the readout says whether the planned sample has
+// been reached.
 package analysis
 
 import (
@@ -23,91 +29,85 @@ type GuardrailSpec struct {
 	HigherIsBetter bool    `json:"higherIsBetter"`
 }
 
-// Request describes one readout.
+// Request describes one readout. Every treatment arm is compared with the
+// control arm.
 type Request struct {
-	Experiment string          `json:"experiment"`
-	Metric     string          `json:"metric"`
-	Control    string          `json:"control"` // defaults to the first variant
-	Alpha      float64         `json:"alpha"`   // defaults to 0.05
-	Tau        float64         `json:"tau"`     // mSPRT mixing scale; 0 = auto
+	Experiment string  `json:"experiment"`
+	Metric     string  `json:"metric"`
+	Alpha      float64 `json:"alpha"` // defaults to 0.05
+	// PlannedN is the sample size per arm fixed before the start. The readout
+	// is final only once every arm has reached it.
+	PlannedN   int             `json:"plannedN"`
 	Guardrails []GuardrailSpec `json:"guardrails"`
 }
 
-// VariantResult is the readout for one treatment arm against control.
-type VariantResult struct {
-	Variant    string            `json:"variant"`
-	N          int               `json:"n"`
-	Mean       float64           `json:"mean"`
+// ArmResult is the readout for one treatment arm against control.
+type ArmResult struct {
+	Arm       string  `json:"arm"`
+	Behaviour string  `json:"behaviour"`
+	N         int     `json:"n"`
+	Mean      float64 `json:"mean"`
+	// Welch is the raw difference from control; CUPEDWelch the same after
+	// CUPED adjustment, with a narrower interval when the pre-period metric
+	// predicts the outcome. The decision uses CUPEDWelch.
 	Welch      stats.Welch       `json:"welch"`
 	CUPED      stats.CUPED       `json:"cuped"`
 	CUPEDWelch stats.Welch       `json:"cupedWelch"`
-	MSPRT      stats.Step        `json:"msprt"`
-	CUPEDMSPRT stats.Step        `json:"cupedMsprt"`
+	Lift       float64           `json:"lift"` // CUPED difference / control mean
 	Guardrails []stats.Guardrail `json:"guardrails,omitempty"`
 }
 
 // Result is the full readout.
 type Result struct {
-	Experiment  string          `json:"experiment"`
-	Metric      string          `json:"metric"`
-	Control     string          `json:"control"`
-	ControlN    int             `json:"controlN"`
-	ControlMean float64         `json:"controlMean"`
-	SRM         stats.SRM       `json:"srm"`
-	Variants    []VariantResult `json:"variants"`
-	Warnings    []string        `json:"warnings,omitempty"`
+	Experiment    string         `json:"experiment"`
+	Status        assign.Status  `json:"status"`
+	Metric        string         `json:"metric"`
+	ControlN      int            `json:"controlN"`
+	ControlMean   float64        `json:"controlMean"`
+	Exposures     map[string]int `json:"exposures"`
+	PlannedN      int            `json:"plannedN"`
+	Final         bool           `json:"final"`
+	Arms          []ArmResult    `json:"arms"`
+	Warnings      []string       `json:"warnings,omitempty"`
+	ConfigVersion int64          `json:"configVersion"`
 }
 
-// Analyze runs the readout for req over store, using cfg for the variant
-// weights (SRM) and the variant order (default control).
+// Analyze runs the readout for req over store. cfg supplies the experiment's
+// arms and behaviours.
 func Analyze(ctx context.Context, store exposure.Store, cfg *assign.Config, req Request) (*Result, error) {
 	if req.Alpha == 0 {
 		req.Alpha = 0.05
 	}
-	var exp *assign.Experiment
-	for i := range cfg.Experiments {
-		if cfg.Experiments[i].Key == req.Experiment {
-			exp = &cfg.Experiments[i]
-		}
-	}
-	if exp == nil {
+	i := cfg.Find(req.Experiment)
+	if i < 0 {
 		return nil, fmt.Errorf("unknown experiment %q", req.Experiment)
 	}
-	if req.Control == "" {
-		req.Control = exp.Variants[0].Name
-	}
-	res := &Result{Experiment: req.Experiment, Metric: req.Metric, Control: req.Control}
+	exp := cfg.Experiments[i]
+	res := &Result{Experiment: req.Experiment, Status: exp.Status, Metric: req.Metric,
+		PlannedN: req.PlannedN, ConfigVersion: cfg.Version}
 
 	counts, err := store.VariantCounts(ctx, req.Experiment)
 	if err != nil {
 		return nil, err
 	}
-	weights := map[string]int{}
-	for _, v := range exp.Variants {
-		weights[v.Name] = v.Weight
-	}
-	res.SRM = stats.SRMTest(counts, weights)
-	if res.SRM.Alarm {
-		res.Warnings = append(res.Warnings, fmt.Sprintf(
-			"SAMPLE RATIO MISMATCH: chi2=%.1f p=%.2g; do not trust metric results", res.SRM.ChiSq, res.SRM.P))
-	}
+	res.Exposures = counts
 
 	rows, err := store.UnitRows(ctx, req.Experiment, req.Metric)
 	if err != nil {
 		return nil, err
 	}
-	byVar := map[string]*stats.Covariance{}
+	byArm := map[string]*stats.Covariance{}
 	for _, r := range rows {
-		c := byVar[r.Variant]
+		c := byArm[r.Variant]
 		if c == nil {
 			c = &stats.Covariance{}
-			byVar[r.Variant] = c
+			byArm[r.Variant] = c
 		}
 		c.Add(r.Pre, r.Post)
 	}
-	ctl := byVar[req.Control]
+	ctl := byArm[assign.ArmControl]
 	if ctl == nil {
-		return nil, fmt.Errorf("no exposures for control variant %q", req.Control)
+		return nil, fmt.Errorf("no exposures for the control arm of %q", req.Experiment)
 	}
 	res.ControlN, res.ControlMean = ctl.N, ctl.Raw().Mean()
 
@@ -128,56 +128,52 @@ func Analyze(ctx context.Context, store exposure.Store, cfg *assign.Config, req 
 		guardRows[g.Metric] = m
 	}
 
-	names := make([]string, 0, len(byVar))
-	for v := range byVar {
-		if v != req.Control {
-			names = append(names, v)
+	names := make([]string, 0, len(byArm))
+	for a := range byArm {
+		if a != assign.ArmControl {
+			names = append(names, a)
 		}
 	}
 	sort.Strings(names)
+	minN := ctl.N
 	for _, name := range names {
-		trt := byVar[name]
-		vr := VariantResult{Variant: name, N: trt.N, Mean: trt.Raw().Mean()}
-		vr.Welch = stats.WelchTest(ctl.Raw(), trt.Raw(), req.Alpha)
+		trt := byArm[name]
+		minN = min(minN, trt.N)
+		ar := ArmResult{Arm: name, Behaviour: exp.Serve[name], N: trt.N, Mean: trt.Raw().Mean()}
+		ar.Welch = stats.WelchTest(ctl.Raw(), trt.Raw(), req.Alpha)
 		fit := ctl.Merge(*trt).Fit()
-		vr.CUPED = fit
-		ctlAdj, trtAdj := stats.AdjustedRunning(*ctl, fit), stats.AdjustedRunning(*trt, fit)
-		vr.CUPEDWelch = stats.WelchTest(ctlAdj, trtAdj, req.Alpha)
-		tau := req.Tau
-		if tau == 0 {
-			tau = autoTau(ctl.Raw(), trt.Raw())
+		ar.CUPED = fit
+		ar.CUPEDWelch = stats.WelchTest(stats.AdjustedRunning(*ctl, fit), stats.AdjustedRunning(*trt, fit), req.Alpha)
+		if res.ControlMean != 0 && !math.IsNaN(res.ControlMean) {
+			ar.Lift = ar.CUPEDWelch.Diff / res.ControlMean
 		}
-		vr.MSPRT = stats.NewMSPRT(tau, req.Alpha).Update(ctl.Raw(), trt.Raw())
-		vr.CUPEDMSPRT = stats.NewMSPRT(tau, req.Alpha).Update(ctlAdj, trtAdj)
 		for _, g := range req.Guardrails {
 			m := guardRows[g.Metric]
 			var c, t stats.Running
-			if m[req.Control] != nil {
-				c = *m[req.Control]
+			if m[assign.ArmControl] != nil {
+				c = *m[assign.ArmControl]
 			}
 			if m[name] != nil {
 				t = *m[name]
 			}
-			vr.Guardrails = append(vr.Guardrails, stats.GuardrailTest(g.Metric, c, t, g.Margin, g.HigherIsBetter, req.Alpha))
+			ar.Guardrails = append(ar.Guardrails, stats.GuardrailTest(g.Metric, c, t, g.Margin, g.HigherIsBetter, req.Alpha))
 		}
-		res.Variants = append(res.Variants, vr)
+		res.Arms = append(res.Arms, ar)
+	}
+
+	switch {
+	case req.PlannedN == 0:
+		res.Warnings = append(res.Warnings, "no planned sample size (plannedN): treat this readout as provisional")
+	case minN < req.PlannedN:
+		res.Warnings = append(res.Warnings, fmt.Sprintf(
+			"not final: the smallest arm has %d of the planned %d units; stopping at the first significant readout inflates false positives", minN, req.PlannedN))
+	default:
+		res.Final = true
+	}
+	if exp.Status != assign.StatusRunning {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("experiment is %s: only exposures logged while it ran are counted", exp.Status))
 	}
 	return res, nil
-}
-
-// autoTau is a pragmatic default for the mSPRT mixing scale when the caller
-// has no prior: a 5% relative lift on the control mean, floored at a tenth
-// of the pooled standard deviation. Only power depends on this choice.
-func autoTau(c, t stats.Running) float64 {
-	sd := math.Sqrt((c.Var() + t.Var()) / 2)
-	tau := 0.05 * math.Abs(c.Mean())
-	if tau < 0.1*sd {
-		tau = 0.1 * sd
-	}
-	if tau == 0 || math.IsNaN(tau) {
-		tau = 1
-	}
-	return tau
 }
 
 // ParseGuardrail parses "metric:margin:higher|lower".

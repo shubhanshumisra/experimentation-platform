@@ -1,5 +1,5 @@
 // Package api is the small HTTP surface: assignment, exposure/metric
-// ingestion, config publish and experiment results.
+// ingestion, experiment results and the admin (control-plane) API.
 package api
 
 import (
@@ -7,22 +7,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/shubhanshumishra/n13-experimentation-platform/internal/admin"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/analysis"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/assign"
+	"github.com/shubhanshumishra/n13-experimentation-platform/internal/auth"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/exposure"
 )
 
 // Server wires the components. Store may be the memory sink or ClickHouse.
+// Admin and Auth are set only on instances that serve the admin API; serving
+// instances leave them nil and only read config.
 type Server struct {
-	Client    *assign.Client
-	Publisher *assign.Publisher
-	Logger    *exposure.Logger
-	Store     exposure.Store
+	Client *assign.Client
+	Logger *exposure.Logger
+	Store  exposure.Store
+	Admin  *admin.Service
+	Auth   auth.Authenticator
 }
 
 func (s *Server) Handler() http.Handler {
@@ -30,7 +34,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	mux.HandleFunc("GET /assign", s.assign)
 	mux.HandleFunc("GET /config", s.getConfig)
-	mux.HandleFunc("PUT /config", s.putConfig)
+	if s.Admin != nil && s.Auth != nil {
+		s.adminRoutes(mux)
+	}
 	mux.HandleFunc("POST /exposure", s.exposure)
 	mux.HandleFunc("POST /metric", s.metric)
 	mux.HandleFunc("GET /results/{exp}", s.results)
@@ -51,8 +57,8 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 	writeJSON(w, code, map[string]string{"error": err.Error()})
 }
 
-// GET /assign?unit=U            -> every running experiment for U
-// GET /assign?unit=U&exp=E      -> just E (404 when not in it)
+// GET /assign?unit=U            -> every live experiment for U
+// GET /assign?unit=U&exp=E      -> just E (404 when unknown, ready or cancelled)
 func (s *Server) assign(w http.ResponseWriter, r *http.Request) {
 	unit := r.URL.Query().Get("unit")
 	if unit == "" {
@@ -74,29 +80,6 @@ func (s *Server) assign(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getConfig(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, s.Client.Config())
-}
-
-// PUT /config publishes a new version (version 0 = auto-increment).
-func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
-	var cfg assign.Config
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	stored, err := s.Publisher.Publish(r.Context(), &cfg)
-	switch {
-	case errors.Is(err, assign.ErrVersionConflict):
-		writeErr(w, http.StatusConflict, err)
-		return
-	case err != nil && stored != nil:
-		// Stored in the shared store but the announcement failed: every
-		// instance still picks it up on its next poll, so report success.
-		slog.Warn("config stored but not announced on pub/sub", "version", stored.Version, "err", err)
-	case err != nil:
-		writeErr(w, 400, err)
-		return
-	}
-	writeJSON(w, 200, stored)
 }
 
 // GET /internal/sync: this instance's config version and how it got it.
@@ -134,16 +117,22 @@ func (s *Server) metric(w http.ResponseWriter, r *http.Request) {
 
 // parseResultsRequest reads the query shared by /results/{exp} and its stream:
 //
-//	?metric=M&control=C&alpha=0.05&tau=0.2
+//	?metric=M&alpha=0.05&plannedN=5000
 //	&guardrail=latency_ms:50:lower  (metric:margin:higher|lower, repeatable)
 func parseResultsRequest(r *http.Request) (analysis.Request, error) {
 	q := r.URL.Query()
-	req := analysis.Request{Experiment: r.PathValue("exp"), Metric: q.Get("metric"), Control: q.Get("control")}
+	req := analysis.Request{Experiment: r.PathValue("exp"), Metric: q.Get("metric")}
 	if req.Metric == "" {
 		return req, errors.New("metric is required")
 	}
 	req.Alpha, _ = strconv.ParseFloat(q.Get("alpha"), 64)
-	req.Tau, _ = strconv.ParseFloat(q.Get("tau"), 64)
+	if v := q.Get("plannedN"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 2 {
+			return req, errors.New("plannedN must be an integer of at least 2 (units per arm)")
+		}
+		req.PlannedN = n
+	}
 	for _, g := range q["guardrail"] {
 		spec, err := analysis.ParseGuardrail(g)
 		if err != nil {

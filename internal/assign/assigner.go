@@ -1,11 +1,22 @@
 package assign
 
-// Assignment is the outcome of evaluating one experiment for one unit.
+// Assignment is what one experiment gives one unit.
 type Assignment struct {
 	Experiment string `json:"experiment"`
 	Layer      string `json:"layer"`
-	Variant    string `json:"variant"`
-	// Bucket is the unit's bucket in the experiment's layer (for debugging).
+	Status     Status `json:"status"`
+	// Arm is the unit's arm (control, A, B, C), or "holdout" for universal
+	// control. It never changes while the experiment keeps its salt.
+	Arm string `json:"arm"`
+	// Behaviour is what the application should show this unit now.
+	Behaviour string `json:"behaviour"`
+	// Tracked is true only while the experiment runs and the unit is in an
+	// arm: the application logs an exposure only for tracked assignments, so
+	// paused, scaled or killed periods never enter the comparison.
+	Tracked bool `json:"tracked"`
+	// Revision of the experiment that produced this answer.
+	Revision int64 `json:"revision"`
+	// Bucket is the unit's hash bucket in this experiment (for debugging).
 	Bucket int `json:"bucket"`
 }
 
@@ -25,43 +36,77 @@ func (c *Config) InHoldout(unit string) bool {
 	return Bucket(c.Holdout.Salt, unit) < c.Holdout.Bps
 }
 
-// Evaluate assigns a unit to every running experiment it falls into.
+// Evaluate answers every live experiment for a unit. Ready and cancelled
+// experiments give no answer, so the application uses its built-in fallback.
+//
 // It is pure: the same (config, unit) always yields the same result, with no
 // state kept per unit anywhere. That is what makes assignment stateless and
-// horizontally scalable, and what makes exposure logging the source of truth
-// for "who actually saw what".
+// horizontally scalable, and what lets an analyst recompute any unit's arm
+// later from the config history.
 func (c *Config) Evaluate(unit string) Result {
-	res := Result{Unit: unit, ConfigVersion: c.Version}
-	if c.InHoldout(unit) {
-		res.InHoldout = true
-		return res
-	}
+	inHoldout := c.InHoldout(unit)
+	res := Result{Unit: unit, ConfigVersion: c.Version, InHoldout: inHoldout}
 	salts := make(map[string]string, len(c.Layers))
 	for _, l := range c.Layers {
 		salts[l.Name] = l.Salt
 	}
 	for i := range c.Experiments {
 		e := &c.Experiments[i]
-		if e.Status != StatusRunning {
+		if e.Status == StatusReady || e.Status == StatusCancelled {
 			continue
 		}
-		b := Bucket(salts[e.Layer], unit)
-		if !e.contains(b) {
-			continue
+		b := Bucket(salts[e.Layer]+"/"+e.Salt, unit)
+		arm := ArmHoldout
+		if !inHoldout {
+			arm = ArmNames(e.Arms)[b*e.Arms/Buckets]
 		}
 		res.Assignments = append(res.Assignments, Assignment{
 			Experiment: e.Key,
 			Layer:      e.Layer,
-			Variant:    e.variantFor(unit),
+			Status:     e.Status,
+			Arm:        arm,
+			Behaviour:  e.behaviourFor(arm),
+			Tracked:    e.Status == StatusRunning && arm != ArmHoldout,
+			Revision:   e.Revision,
 			Bucket:     b,
 		})
 	}
 	return res
 }
 
-// Assign evaluates a single experiment. ok is false when the unit is in the
-// holdout, the experiment is unknown/not running, or the unit is outside its
-// bucket ranges.
+// behaviourFor is the whole serving rule of the lifecycle:
+//
+//	status     arm units          universal control
+//	running    their arm's        baseline
+//	paused     baseline           baseline
+//	scaled     winner             baseline
+//	graduated  winner             winner
+//	killed     baseline           baseline
+//
+// Control always serves the baseline (lifecycle.go refuses to change it), so
+// "control's current behaviour" and "the original baseline" never differ and a
+// kill is always a true rollback.
+func (e *Experiment) behaviourFor(arm string) string {
+	switch e.Status {
+	case StatusRunning:
+		if arm == ArmHoldout {
+			return e.Baseline
+		}
+		return e.Serve[arm]
+	case StatusScaled:
+		if arm == ArmHoldout {
+			return e.Baseline
+		}
+		return e.Winner
+	case StatusGraduated:
+		return e.Winner
+	default: // paused, killed
+		return e.Baseline
+	}
+}
+
+// Assign evaluates a single experiment. ok is false when the experiment is
+// unknown, ready or cancelled.
 func (c *Config) Assign(expKey, unit string) (Assignment, bool) {
 	for _, a := range c.Evaluate(unit).Assignments {
 		if a.Experiment == expKey {
@@ -69,34 +114,4 @@ func (c *Config) Assign(expKey, unit string) (Assignment, bool) {
 		}
 	}
 	return Assignment{}, false
-}
-
-func (e *Experiment) contains(b int) bool {
-	for _, r := range e.Ranges {
-		if b >= r.Lo && b < r.Hi {
-			return true
-		}
-	}
-	return false
-}
-
-// variantFor picks the arm with a hash that is independent of the layer
-// bucket, so growing an experiment's ranges (ramping it up) keeps every
-// already-assigned unit in the same arm.
-func (e *Experiment) variantFor(unit string) string {
-	total := 0
-	for _, v := range e.Variants {
-		total += v.Weight
-	}
-	b := Bucket(e.Key+"/"+e.Salt, unit)
-	// Scale the bucket into weight space, then walk the arms.
-	x := b * total / Buckets
-	acc := 0
-	for _, v := range e.Variants {
-		acc += v.Weight
-		if x < acc {
-			return v.Name
-		}
-	}
-	return e.Variants[len(e.Variants)-1].Name
 }

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<OAuthV2 continueOnError="false" enabled="true" name="OA-VerifyArms">
+  <DisplayName>OA-VerifyArms</DisplayName>
+  <!-- Bearer token from the experimentation-oauth proxy; the admin flows that use
+       this policy need scope experiments.arms (see internal/auth.Roles). -->
+  <Operation>VerifyAccessToken</Operation>
+  <Scope>experiments.arms</Scope>
+</OAuthV2>

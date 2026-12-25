@@ -222,7 +222,7 @@ func TestInstancesShareStoreConverge(t *testing.T) {
 	defer b.Close()
 	next := cfg2layers()
 	next.Version = 0
-	next.Experiments[0].Variants[0].Weight = 3
+	next.Experiments[0].Serve["A"] = "other_intro"
 	if _, err := NewPublisher(shared, bus).Publish(ctx, next); err != nil {
 		t.Fatal(err)
 	}

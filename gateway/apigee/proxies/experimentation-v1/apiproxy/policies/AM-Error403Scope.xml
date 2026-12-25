@@ -4,7 +4,7 @@
   <Set>
     <StatusCode>403</StatusCode>
     <ReasonPhrase>Forbidden</ReasonPhrase>
-    <Payload contentType="application/json">{"error":"token lacks scope config.write"}</Payload>
+    <Payload contentType="application/json">{"error":"token lacks the scope this admin action needs"}</Payload>
   </Set>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
 </AssignMessage>

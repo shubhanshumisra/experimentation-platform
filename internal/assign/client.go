@@ -328,20 +328,81 @@ func (p *Publisher) Publish(ctx context.Context, cfg *Config) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.bus != nil {
-		if err := p.bus.Publish(ctx, Topic, []byte(strconv.FormatInt(stored.Version, 10))); err != nil {
-			// Stored but not announced: clients still pick it up by polling.
-			return stored, err
-		}
+	if err := p.Announce(ctx, stored.Version); err != nil {
+		// Stored but not announced: clients still pick it up by polling.
+		return stored, err
 	}
 	return stored, nil
 }
 
+// Announce tells every client that version v exists. The message is only the
+// version number: a lost or late message cannot leave a client with wrong
+// settings, because each client reads the config itself from the store.
+func (p *Publisher) Announce(ctx context.Context, v int64) error {
+	if p.bus == nil {
+		return nil
+	}
+	return p.bus.Publish(ctx, Topic, []byte(strconv.FormatInt(v, 10)))
+}
+
 // MemoryStore is an in-process config store that doubles as a Source. It is
 // per process: with several server instances, use a shared store (Mongo).
+// It also implements ChangeStore.
 type MemoryStore struct {
-	mu  sync.RWMutex
-	cfg *Config
+	mu      sync.RWMutex
+	cfg     *Config
+	changes []Change
+}
+
+// SaveChange implements ChangeStore.
+func (m *MemoryStore) SaveChange(_ context.Context, cfg *Config, ch Change) (*Config, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var cur int64
+	if m.cfg != nil {
+		cur = m.cfg.Version
+	}
+	if cfg.Version <= cur {
+		return nil, ErrVersionConflict
+	}
+	if ch.IdempotencyKey != "" {
+		for _, c := range m.changes {
+			if c.IdempotencyKey == ch.IdempotencyKey {
+				return nil, ErrVersionConflict
+			}
+		}
+	}
+	cp := cfg.Clone()
+	ch.Version = cp.Version
+	m.cfg = cp
+	m.changes = append(m.changes, ch)
+	return cp.Clone(), nil
+}
+
+// History implements ChangeStore.
+func (m *MemoryStore) History(_ context.Context, experiment string) ([]Change, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []Change
+	for _, c := range m.changes {
+		if c.Experiment == experiment {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// FindChange implements ChangeStore.
+func (m *MemoryStore) FindChange(_ context.Context, key string) (*Change, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for i := range m.changes {
+		if m.changes[i].IdempotencyKey == key {
+			c := m.changes[i]
+			return &c, nil
+		}
+	}
+	return nil, nil
 }
 
 func NewMemoryStore(initial *Config) *MemoryStore { return &MemoryStore{cfg: initial} }

@@ -51,7 +51,29 @@ func OpenMongo(ctx context.Context, uri, db string) (*Mongo, error) {
 		_ = client.Disconnect(context.Background())
 		return nil, fmt.Errorf("configstore: ping mongo: %w", err)
 	}
-	return &Mongo{client: client, coll: client.Database(db).Collection(Collection)}, nil
+	m := &Mongo{client: client, coll: client.Database(db).Collection(Collection)}
+	if err := m.ensureIndexes(ctx); err != nil {
+		_ = client.Disconnect(context.Background())
+		return nil, err
+	}
+	return m, nil
+}
+
+// ensureIndexes: history lookups by experiment, and a unique idempotency key
+// so two concurrent copies of one admin request cannot both be saved.
+func (m *Mongo) ensureIndexes(ctx context.Context) error {
+	_, err := m.coll.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "change.experiment", Value: 1}, {Key: "_id", Value: 1}}},
+		{
+			Keys: bson.D{{Key: "change.idempotencyKey", Value: 1}},
+			Options: options.Index().SetUnique(true).
+				SetPartialFilterExpression(bson.D{{Key: "change.idempotencyKey", Value: bson.D{{Key: "$type", Value: "string"}}}}),
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("configstore: create indexes: %w", err)
+	}
+	return nil
 }
 
 // Close disconnects.
@@ -162,4 +184,114 @@ func (m *Mongo) Seed(ctx context.Context, cfg *assign.Config) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// toBSON converts a value through its JSON form, so stored documents use the
+// same field names as the API.
+func toBSON(v any) (bson.D, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var d bson.D
+	err = bson.UnmarshalExtJSON(b, false, &d)
+	return d, err
+}
+
+func fromBSON(raw bson.Raw, v any) error {
+	b, err := bson.MarshalExtJSON(raw, false, false)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+// SaveChange implements assign.ChangeStore: it inserts cfg as version
+// cfg.Version together with the change that produced it. A duplicate key,
+// on _id (another writer took the version) or on the idempotency key (a
+// concurrent copy of the same request), is reported as ErrVersionConflict.
+func (m *Mongo) SaveChange(ctx context.Context, cfg *assign.Config, ch assign.Change) (*assign.Config, error) {
+	if cfg.Version <= 0 {
+		return nil, errors.New("configstore: SaveChange needs an explicit version")
+	}
+	ch.Version = cfg.Version
+	body, err := toBSON(cfg)
+	if err != nil {
+		return nil, err
+	}
+	change, err := toBSON(&ch)
+	if err != nil {
+		return nil, err
+	}
+	if ch.IdempotencyKey == "" {
+		change = removeKey(change, "idempotencyKey") // keep it out of the unique index
+	}
+	_, err = m.coll.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: cfg.Version},
+		{Key: "config", Value: body},
+		{Key: "change", Value: change},
+		{Key: "createdAt", Value: time.Now().UTC()},
+	})
+	if mongo.IsDuplicateKeyError(err) {
+		return nil, assign.ErrVersionConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	return cfg.Clone(), nil
+}
+
+func removeKey(d bson.D, k string) bson.D {
+	out := d[:0]
+	for _, e := range d {
+		if e.Key != k {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// History implements assign.ChangeStore.
+func (m *Mongo) History(ctx context.Context, experiment string) ([]assign.Change, error) {
+	cur, err := m.coll.Find(ctx, bson.D{{Key: "change.experiment", Value: experiment}},
+		options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}).SetProjection(bson.D{{Key: "change", Value: 1}}))
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	var out []assign.Change
+	for cur.Next(ctx) {
+		var doc struct {
+			Change bson.Raw `bson:"change"`
+		}
+		if err := cur.Decode(&doc); err != nil {
+			return nil, err
+		}
+		var ch assign.Change
+		if err := fromBSON(doc.Change, &ch); err != nil {
+			return nil, err
+		}
+		out = append(out, ch)
+	}
+	return out, cur.Err()
+}
+
+// FindChange implements assign.ChangeStore.
+func (m *Mongo) FindChange(ctx context.Context, key string) (*assign.Change, error) {
+	var doc struct {
+		Change bson.Raw `bson:"change"`
+	}
+	err := m.coll.FindOne(ctx, bson.D{{Key: "change.idempotencyKey", Value: key}},
+		options.FindOne().SetProjection(bson.D{{Key: "change", Value: 1}})).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ch assign.Change
+	if err := fromBSON(doc.Change, &ch); err != nil {
+		return nil, err
+	}
+	return &ch, nil
 }

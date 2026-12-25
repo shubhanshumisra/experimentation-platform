@@ -8,7 +8,6 @@ $base = "https://$hostName/v1/exp"
 $tokenUrl = "https://$hostName/v1/oauth/token"
 $keys = Get-Content $KeysFile -Raw | ConvertFrom-Json
 $free = $keys.'dashboard-free'
-$pro = $keys.'admin-pro'
 $tmp = Join-Path $env:TEMP 'exp-smoke'
 New-Item -ItemType Directory -Force $tmp | Out-Null
 $script:failed = 0
@@ -58,7 +57,9 @@ foreach ($i in 1..12) {
   $u = "smoke-$i"
   $a = (Invoke-Http GET "$base/assign?unit=$u&exp=monthly_price" @($K))
   if ($a.Code -ne 200) { continue }
-  $variant = ($a.Body | ConvertFrom-Json).variant
+  $as = $a.Body | ConvertFrom-Json
+  if (-not $as.tracked) { continue }   # universal control: no exposure
+  $variant = $as.arm
   $e = Invoke-Http POST "$base/exposure" @($K, $J) "{`"unit`":`"$u`",`"exp`":`"monthly_price`",`"variant`":`"$variant`"}"
   $m = Invoke-Http POST "$base/metric" @($K, $J) "{`"unit`":`"$u`",`"metric`":`"lessons`",`"value`":$($i % 4)}"
   if ($e.Code -ne 202 -or $m.Code -ne 202) { $okIngest = $false }
@@ -69,39 +70,56 @@ Start-Sleep 2   # the backend's logger flushes in batches
 $q = "$base/results/monthly_price?metric=lessons&smoke=$([guid]::NewGuid().ToString('N'))"
 $r1 = Invoke-Http GET $q @($K)
 $r2 = Invoke-Http GET $q @($K)
-Check 'results -> 200 readout' ($r1.Code -eq 200 -and $r1.Body -match '"srm"') "$($r1.Code) $($r1.Body)"
+Check 'results -> 200 readout' ($r1.Code -eq 200 -and $r1.Body -match '"arms"') "$($r1.Code) $($r1.Body)"
 Check 'second identical results call is a cache hit' ($r2.Headers['x-cache-hit'] -eq 'true') "x-cache-hit=$($r2.Headers['x-cache-hit'])"
 
 $r = Invoke-Http GET "$base/results/monthly_price/stream?metric=lessons&interval=300ms&max=3" @($K) -Extra @('-N', '--max-time', '20')
 $events = ([regex]::Matches([string]$r.Body, '(?m)^event: readout')).Count
 Check 'SSE stream -> 3 readout events' ($r.Code -eq 200 -and $r.Headers['content-type'] -like 'text/event-stream*' -and $events -eq 3) "$($r.Code) $($r.Headers['content-type']) events=$events"
 
-$cfg = (Invoke-Http GET "$base/config" @($K)).Body
-$cfgObj = $cfg | ConvertFrom-Json
-$cfgObj.version = 0
-$cfgJson = $cfgObj | ConvertTo-Json -Depth 10
-
-$r = Invoke-Http PUT "$base/config" @($K, $J) $cfgJson
-Check 'PUT /config without token -> 401' ($r.Code -eq 401) "$($r.Code)"
-
-# The free product has no config.write scope: either no token is issued or the PUT is refused.
-$t = Invoke-Http POST $tokenUrl @('Content-Type: application/x-www-form-urlencoded') 'grant_type=client_credentials&scope=config.write' -Extra @('-u', "$($free.key):$($free.secret)")
-if ($t.Code -eq 200) {
-  $ft = ($t.Body | ConvertFrom-Json).access_token
-  $r = Invoke-Http PUT "$base/config" @($K, $J, "Authorization: Bearer $ft") $cfgJson
-  Check 'free app token cannot publish config (403)' ($r.Code -eq 403) "$($r.Code) $($r.Body)"
-} else {
-  Check 'free app cannot get a config.write token' ($t.Code -in 400, 401) "$($t.Code) $($t.Body)"
+# ---- Admin API: RBAC through OAuth scopes ----------------------------------
+# Each admin app asks for the scopes of its role (saved by 3-setup-products.ps1).
+function Get-Token($app) {
+  $t = Invoke-Http POST $tokenUrl @('Content-Type: application/x-www-form-urlencoded') "grant_type=client_credentials&scope=$([uri]::EscapeDataString($app.scope))" -Extra @('-u', "$($app.key):$($app.secret)")
+  if ($t.Code -ne 200) { return $null }
+  ($t.Body | ConvertFrom-Json).access_token
+}
+$viewer = $keys.'admin-viewer'; $editor = $keys.'admin-editor'; $lifecycle = $keys.'admin-lifecycle'
+$vt = Get-Token $viewer; $et = Get-Token $editor; $lt = Get-Token $lifecycle
+Check 'each admin app gets a token for its role' ($vt -and $et -and $lt)
+function Admin([string]$Method, [string]$Path, $app, [string]$token, [string]$Body = $null, [string[]]$More = @()) {
+  $h = @("x-api-key: $($app.key)", $J) + $More
+  if ($token) { $h += "Authorization: Bearer $token" }
+  Invoke-Http $Method "$base/admin/experiments$Path" $h $Body
 }
 
-$t = Invoke-Http POST $tokenUrl @('Content-Type: application/x-www-form-urlencoded') 'grant_type=client_credentials&scope=config.write' -Extra @('-u', "$($pro.key):$($pro.secret)")
-Check 'pro app gets a token' ($t.Code -eq 200) "$($t.Code) $($t.Body)"
-if ($t.Code -eq 200) {
-  $pt = ($t.Body | ConvertFrom-Json).access_token
-  $r = Invoke-Http PUT "$base/config" @("x-api-key: $($pro.key)", $J, "Authorization: Bearer $pt") $cfgJson
-  $newVersion = try { ($r.Body | ConvertFrom-Json).version } catch { -1 }
-  Check 'pro token publishes a new config version' ($r.Code -eq 200 -and $newVersion -gt 0) "$($r.Code) $($r.Body)"
-}
+$r = Admin GET '' $viewer $null
+Check 'admin API without a token -> 401' ($r.Code -eq 401 -and (Is-JsonError $r)) "$($r.Code) $($r.Body)"
+$r = Admin GET '' $viewer $vt
+Check 'viewer lists experiments' ($r.Code -eq 200) "$($r.Code)"
+
+$key = "smoke_$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+$spec = "{`"key`":`"$key`",`"layer`":`"onboarding`",`"arms`":4,`"serve`":{`"control`":`"old`",`"A`":`"new`",`"B`":`"old`",`"C`":`"old`"},`"reason`":`"smoke test`"}"
+$r = Admin POST '' $viewer $vt $spec
+Check 'viewer cannot register (403)' ($r.Code -eq 403) "$($r.Code) $($r.Body)"
+$r = Admin POST '' $editor $et $spec
+Check 'editor registers (201)' ($r.Code -eq 201) "$($r.Code) $($r.Body)"
+$r = Admin POST "/$key/start" $editor $et '{"revision":1,"reason":"smoke"}'
+Check 'editor cannot start (403: start needs lifecycle_admin)' ($r.Code -eq 403) "$($r.Code) $($r.Body)"
+$r = Admin POST "/$key/start" $viewer $vt '{"revision":1,"reason":"smoke"}' @('X-Scopes: experiments.start')
+Check 'a client-sent X-Scopes header grants nothing (403)' ($r.Code -eq 403) "$($r.Code) $($r.Body)"
+$r = Admin POST "/$key/start" $lifecycle $lt '{"revision":1,"reason":"smoke"}'
+Check 'lifecycle admin starts (200)' ($r.Code -eq 200) "$($r.Code) $($r.Body)"
+$r = Admin POST "/$key/arms" $lifecycle $lt '{"revision":2,"reason":"ramp","arm":"B","behaviour":"new"}'
+Check 'lifecycle admin ramps arm B (200)' ($r.Code -eq 200) "$($r.Code) $($r.Body)"
+$r = Admin POST "/$key/kill" $lifecycle $lt '{"revision":2,"reason":"stale"}'
+Check 'stale revision -> 409' ($r.Code -eq 409) "$($r.Code) $($r.Body)"
+$r = Admin POST "/$key/kill" $lifecycle $lt '{"revision":3,"reason":"smoke done"}' @('Idempotency-Key: smoke-kill-' + $key)
+$r2 = Admin POST "/$key/kill" $lifecycle $lt '{"revision":3,"reason":"smoke done"}' @('Idempotency-Key: smoke-kill-' + $key)
+Check 'kill applied once on a double click' ($r.Code -eq 200 -and $r2.Code -eq 200 -and $r2.Body -match '"replayed":true') "$($r.Code) $($r2.Code) $($r2.Body)"
+$r = Admin GET "/$key/history" $viewer $vt
+$changes = try { @(($r.Body | ConvertFrom-Json).changes).Count } catch { 0 }
+Check 'viewer reads a 4-change history' ($r.Code -eq 200 -and $changes -eq 4) "$($r.Code) changes=$changes"
 
 $r = Invoke-Http GET "$base/nope" @($K)
 Check 'unknown path -> 404 JSON' ($r.Code -eq 404 -and (Is-JsonError $r)) "$($r.Code) $($r.Body)"

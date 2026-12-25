@@ -1,6 +1,5 @@
 // Package stats holds the estimators and tests the analysis service runs:
-// Welch's t-test, CUPED, the mixture SPRT (always-valid p-values), the
-// sample-ratio-mismatch chi-square and non-inferiority guardrails.
+// Welch's t-test, CUPED and non-inferiority guardrails.
 //
 // Everything is expressed over running sums so the same code serves the
 // batch analysis and the per-peek simulation in O(1) per update.
