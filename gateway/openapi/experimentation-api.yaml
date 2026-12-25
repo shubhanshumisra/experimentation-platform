@@ -137,7 +137,7 @@ paths:
     put:
       tags: [config]
       summary: Publish a new config version (pushed to every SDK)
-      description: Version 0 means "next version". Needs API key and an OAuth token with `config.write`.
+      description: Version 0 means "next version". The config is stored in the shared config store and announced to every instance over pub/sub; instances that miss the announcement pick it up on their next poll. Needs API key and an OAuth token with `config.write`.
       operationId: putConfig
       security:
         - apiKey: []
@@ -157,6 +157,11 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403":
           description: Token lacks the config.write scope
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: The requested version is not newer than the stored one (another publisher got there first); send version 0 to take the next version
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }

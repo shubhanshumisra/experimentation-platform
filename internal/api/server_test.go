@@ -276,3 +276,35 @@ func TestResultsStreamStopsOnDisconnect(t *testing.T) {
 		t.Fatal("handler still running after the client disconnected")
 	}
 }
+
+func TestPutConfigVersionConflict(t *testing.T) {
+	s, ts := newServer(t)
+	cfg := *s.Client.Config() // version 1
+	if code := send(t, http.MethodPut, ts.URL+"/config", &cfg); code != http.StatusConflict {
+		t.Fatalf("re-publishing version 1: status %d, want 409", code)
+	}
+	cfg.Version = 0
+	if code := send(t, http.MethodPut, ts.URL+"/config", &cfg); code != 200 {
+		t.Fatalf("version 0: status %d, want 200", code)
+	}
+}
+
+func TestInternalSync(t *testing.T) {
+	s, ts := newServer(t)
+	cfg := *s.Client.Config()
+	cfg.Version = 0
+	if code := send(t, http.MethodPut, ts.URL+"/config", &cfg); code != 200 {
+		t.Fatal(code)
+	}
+	deadline := time.Now().Add(time.Second)
+	for s.Client.Config().Version != 2 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	var st assign.Stats
+	if code := get(t, ts.URL+"/internal/sync", &st); code != 200 {
+		t.Fatal(code)
+	}
+	if st.ConfigVersion != 2 || st.LastChangeVia != "push" || st.PushRefreshes != 1 || st.MissedPushes != 0 || st.PubSubSuspect {
+		t.Fatalf("sync stats = %+v, want version 2 delivered by push", st)
+	}
+}

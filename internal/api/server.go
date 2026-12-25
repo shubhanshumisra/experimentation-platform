@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -34,6 +35,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /metric", s.metric)
 	mux.HandleFunc("GET /results/{exp}", s.results)
 	mux.HandleFunc("GET /results/{exp}/stream", s.resultsStream)
+	// Not published through Apigee (unmatched paths get RF-NotFound there):
+	// operators call it on an instance to see how it keeps its config in sync.
+	mux.HandleFunc("GET /internal/sync", s.syncStatus)
 	return mux
 }
 
@@ -80,11 +84,24 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stored, err := s.Publisher.Publish(r.Context(), &cfg)
-	if err != nil {
+	switch {
+	case errors.Is(err, assign.ErrVersionConflict):
+		writeErr(w, http.StatusConflict, err)
+		return
+	case err != nil && stored != nil:
+		// Stored in the shared store but the announcement failed: every
+		// instance still picks it up on its next poll, so report success.
+		slog.Warn("config stored but not announced on pub/sub", "version", stored.Version, "err", err)
+	case err != nil:
 		writeErr(w, 400, err)
 		return
 	}
 	writeJSON(w, 200, stored)
+}
+
+// GET /internal/sync: this instance's config version and how it got it.
+func (s *Server) syncStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, s.Client.Stats())
 }
 
 func (s *Server) exposure(w http.ResponseWriter, r *http.Request) {

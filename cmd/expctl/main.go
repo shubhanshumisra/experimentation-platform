@@ -21,6 +21,7 @@ import (
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/analysis"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/api"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/assign"
+	"github.com/shubhanshumishra/n13-experimentation-platform/internal/configstore"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/exposure"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/plot"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/pubsub"
@@ -120,11 +121,18 @@ func serve(args []string) error {
 	addr := fs.String("addr", ":8089", "listen address")
 	ch := fs.String("clickhouse", "", "ClickHouse native addr (e.g. 127.0.0.1:19000); empty = in-memory")
 	rd := fs.String("redis", "", "Redis addr for config pub/sub; empty = in-process bus")
-	cfgPath := fs.String("config", "", "initial config JSON (default: built-in demo config)")
+	mg := fs.String("mongo", "", "MongoDB URI for the shared config store (or $MONGO_URI); empty = in-memory, single instance only")
+	mgDB := fs.String("mongo-db", "spo26_n13", "MongoDB database for the config store")
+	poll := fs.Duration("poll", 3*time.Second, "config poll interval: the worst-case delay for a change when pub/sub fails")
+	jitter := fs.Duration("jitter", time.Second, "max random delay before a pub/sub-triggered config read (spreads the load on the store)")
+	cfgPath := fs.String("config", "", "initial config JSON (default: built-in demo config); with -mongo it only seeds an empty store")
 	_ = fs.Parse(args)
 	// Cloud Run (and similar platforms) set PORT; it wins unless -addr was given.
 	if p := os.Getenv("PORT"); p != "" && !flagSet(fs, "addr") {
 		*addr = ":" + p
+	}
+	if *mg == "" {
+		*mg = os.Getenv("MONGO_URI") // keeps credentials out of the command line
 	}
 	// Cloud Run sends SIGTERM before stopping an instance.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -141,8 +149,14 @@ func serve(args []string) error {
 		}
 	}
 	bus := openBus(*rd)
-	store := assign.NewMemoryStore(cfg)
-	client, err := assign.New(ctx, assign.Options{Source: store, Bus: bus, PollInterval: 30 * time.Second})
+	src, store, srcName, closeStore, err := openConfigStore(ctx, *mg, *mgDB, cfg)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
+	client, err := assign.New(ctx, assign.Options{
+		Source: src, SourceName: srcName, Bus: bus, PollInterval: *poll, Jitter: *jitter,
+	})
 	if err != nil {
 		return err
 	}
@@ -164,11 +178,38 @@ func serve(args []string) error {
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 	}()
-	slog.Info("listening", "addr", *addr, "clickhouse", *ch != "", "redis", *rd != "")
+	slog.Info("listening", "addr", *addr, "clickhouse", *ch != "", "redis", *rd != "",
+		"configStore", srcName, "configVersion", client.Config().Version, "poll", *poll, "jitter", *jitter)
 	if err := hs.ListenAndServe(); err != http.ErrServerClosed {
 		return err
 	}
 	return nil
+}
+
+// openConfigStore returns the config Source and Store. With a Mongo URI every
+// instance shares one store, seeded with cfg by whichever instance finds it
+// empty first; otherwise the store lives in this process only.
+func openConfigStore(ctx context.Context, uri, db string, cfg *assign.Config) (assign.Source, assign.Store, string, func(), error) {
+	if uri == "" {
+		m := assign.NewMemoryStore(cfg)
+		return m, m, "memory", func() {}, nil
+	}
+	m, err := configstore.OpenMongo(ctx, uri, db)
+	if err != nil {
+		return nil, nil, "", nil, err
+	}
+	seeded, err := m.Seed(ctx, cfg)
+	if err != nil {
+		_ = m.Close(context.Background())
+		return nil, nil, "", nil, err
+	}
+	slog.Info("config store: mongo", "db", db, "seeded", seeded)
+	closeFn := func() {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = m.Close(cctx)
+	}
+	return m, m, "mongo", closeFn, nil
 }
 
 func simulate(args []string) error {

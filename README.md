@@ -7,8 +7,9 @@ analytics store:
   `salt:unit` into 10,000 buckets; experiments live in **layers** (mutually
   exclusive by non-overlapping bucket ranges, validated), layers are orthogonal
   to each other (per-layer salt); a **universal-control holdout** (global slice
-  of units that no experiment ever touches); versioned config **pushed over
-  pub/sub** (in-process bus or Redis) with a **polling fallback**. The hot path is
+  of units that no experiment ever touches); versioned config kept in a **shared MongoDB store**, **announced over
+  pub/sub** (in-process bus or Redis) with **jittered reads** and a **polling
+  fallback** that also detects a broken subscription. The hot path is
   one atomic pointer load plus hashing: ~160 ns, 1 allocation.
 - **Exposure logger** (`internal/exposure`): non-blocking, batched, async writes
   of exposures and metric events to ClickHouse MergeTree tables (or memory for
@@ -59,7 +60,13 @@ make test             # go test ./...  (in-memory paths; no Docker needed)
 make simulate         # reproduces results/ (5000 A/A + 5000 A/B, two horizons, ~20 s)
 make demo             # starts ClickHouse in Docker, loads 40k units, analyses there
 make test-integration # same tests with the ClickHouse + Redis adapters exercised
+MONGO_URI=mongodb://localhost:27017 go test ./internal/configstore/   # shared config store tests
 ```
+
+Several instances that share config: give each one the same `-mongo` (or
+`$MONGO_URI`) and `-redis`, e.g. `./bin/expctl serve -addr :8089 -mongo mongodb://localhost:27017 -redis 127.0.0.1:6379`
+(`-poll 3s` and `-jitter 1s` are the defaults). Without `-mongo` the config lives
+in one process only.
 
 Serve the API: `make serve` (or `./bin/expctl serve` for all in-memory), then
 
@@ -70,6 +77,7 @@ curl -X POST localhost:8089/metric   -d '{"unit":"user-42","metric":"lessons","v
 curl 'localhost:8089/results/monthly_price?metric=lessons&guardrail=latency_ms:10:lower'
 curl -X PUT localhost:8089/config -d @config.json   # version 0 = auto-bump; every SDK refreshes
 curl -N 'localhost:8089/results/monthly_price/stream?metric=lessons&interval=1s&max=5'   # SSE readouts
+curl localhost:8089/internal/sync                    # this instance: config version, push/poll counts, missed pushes
 ```
 
 ## Design notes
@@ -95,11 +103,24 @@ layer is consulted; they get an empty assignment list and are never exposed.
 They are the only clean baseline for the cumulative effect of everything that
 shipped, which is why the holdout is global and not per layer.
 
-**Push + poll.** The pub/sub message only carries a version number; the SDK
-re-fetches the config from its source on every message and ignores anything
-not newer than what it holds. Lost messages are covered by the ticker. The
-subscription is opened before the initial fetch so a publish in between is
-not missed (that race showed up as a flaky test and was fixed by reordering).
+**Shared store, push + poll.** Every published config is a new document in
+MongoDB (`internal/configstore`) whose `_id` is its version, so two
+publishers cannot both take version 8 (the loser gets a duplicate-key error
+and retries as 9) and the history doubles as an audit log. Redis carries only
+the version number. Each instance keeps the config in memory and answers
+`/assign` from there without touching Mongo, so all instances on the same
+version give the same answer for a unit. On an announcement newer than what
+it holds, an instance waits a random jitter (default up to 1 s, coalescing
+repeats) and then reads Mongo, so a fleet does not hit it at once. Every
+poll interval (default 3 s) it reads only the latest `_id` from the index and
+fetches the document only when it is newer: that bounds the delay when
+pub/sub fails. If polling finds a version that no announcement delivered
+within a grace period, the instance counts a missed push and flags pub/sub as
+suspect (`GET /internal/sync`). A single global version counter is used
+instead of a sum of per-experiment versions, which can stay unchanged across
+two edits. The subscription is opened before the initial fetch so a publish
+in between is not missed (that race showed up as a flaky test and was fixed by
+reordering).
 
 **Exposure, not assignment, is logged.** Assignment is pure and stateless;
 what goes to ClickHouse is the moment a variant actually affected the unit. A
@@ -137,6 +158,7 @@ cmd/expctl              CLI: serve, simulate, demo, assign
 cmd/gwload              open-loop load generator for the gateway (status mix, latency percentiles)
 internal/assign         hash, config + validation, evaluate, SDK client (push+poll), publisher
 internal/pubsub         Bus interface, in-process bus, Redis adapter
+internal/configstore    shared, versioned config store in MongoDB (Source, VersionSource, Store)
 internal/exposure       Exposure/Metric types, batched async Logger, Memory and ClickHouse sinks/stores
 internal/stats          Running sums, Welch, CUPED, mSPRT, SRM, guardrail
 internal/analysis       experiment readout over a Store
