@@ -1,170 +1,208 @@
-# Experimentation platform: bucketing, exposure logs, sequential testing
+# Experimentation platform: assignment, experiment lifecycle, readouts
 
-A small but complete A/B experimentation stack in Go 1.26 with ClickHouse as the
-analytics store:
+A small but complete A/B experimentation stack in Go 1.26, with MongoDB as the
+config store, Redis pub/sub for change signals, ClickHouse for exposures, and
+an Apigee X gateway in front:
 
-- **Assignment library** (`internal/assign`): deterministic xxhash bucketing of
-  `salt:unit` into 10,000 buckets; experiments live in **layers** (mutually
-  exclusive by non-overlapping bucket ranges, validated), layers are orthogonal
-  to each other (per-layer salt); a **universal-control holdout** (global slice
-  of units that no experiment ever touches); versioned config kept in a **shared MongoDB store**, **announced over
-  pub/sub** (in-process bus or Redis) with **jittered reads** and a **polling
-  fallback** that also detects a broken subscription. The hot path is
-  one atomic pointer load plus hashing: ~160 ns, 1 allocation.
-- **Exposure logger** (`internal/exposure`): non-blocking, batched, async writes
-  of exposures and metric events to ClickHouse MergeTree tables (or memory for
-  tests). Exposure time splits each unit's metric stream into a pre-period
-  covariate (for CUPED) and the outcome.
-- **Analysis** (`internal/stats`, `internal/analysis`): sample-ratio-mismatch
-  chi-square alarm first, then per-variant means, Welch t-test, **CUPED**
-  variance reduction, the **mSPRT** always-valid p-value and confidence
-  sequence (Johari, Pekelis, Walsh 2017), and **guardrail** non-inferiority
-  tests. Exposed as `GET /results/{exp}` and used by the simulation.
-- **Simulation** (`internal/sim`): thousands of A/A and A/B experiments run
-  through the real assigner and the real statistics with peeking every k users,
-  to measure false-positive rates, power, CUPED's variance reduction and SRM
-  behaviour empirically. Plots and a metrics JSON land in `results/`.
-- **HTTP API + CLI** (`internal/api`, `cmd/expctl`): `/assign`, `/exposure`,
-  `/metric`, `/config` (PUT publishes a new version), `/results/{exp}`;
-  `expctl serve | simulate | demo | assign`.
-- **API gateway** (`gateway/`): the API published through **Apigee X** in front
-  of a private Cloud Run service: OpenAPI 3 spec, API keys and API products
-  (free / pro tiers), OAuth 2.0 client credentials for config publishing, spike
-  arrest and per-product quota, a response cache on readouts, uniform JSON
-  errors, and a server-sent-events stream of live readouts
-  (`GET /results/{exp}/stream`). See [gateway/README.md](gateway/README.md).
+- **Assignment library** (`internal/assign`): every experiment deals units into
+  **2 or 4 equal arms** (control, A, B, C) with an xxhash of
+  `layerSalt/experimentSalt:unit`, so experiments are independent of each
+  other. A **universal control** (global holdout) is decided first and never
+  enters an experiment until it graduates. Experiments are grouped in
+  **layers**, each with its own salt. The hot path is one atomic pointer load
+  plus hashing.
+- **Experiment lifecycle** (`internal/assign/lifecycle.go`):
+  `ready -> running <-> paused -> scaled -> graduated`, `kill` from running,
+  paused or scaled, `cancel` from ready. What each arm receives is a setting
+  (`serve`: arm -> behaviour), so ramping, pausing, scaling and killing change
+  what people see **without moving anyone between arms and without a deploy**.
+- **Admin API** (`internal/admin`, `internal/api/admin.go`): one endpoint per
+  action. Every change needs a written reason and the experiment's revision
+  (a stale screen gets 409, not a silent overwrite), an optional
+  Idempotency-Key makes a double click apply once, and every change is stored
+  with who, when, why and the experiment before and after: the
+  **change history** is part of the config store.
+- **RBAC through OAuth scopes** (`internal/auth`, `gateway/`): roles `viewer`,
+  `editor` and `lifecycle_admin` map to scopes `experiments.read|write|start|arms|scale|kill`.
+  Apigee checks the scope on each admin route, and the backend checks it again.
+- **Shared config, push + poll** (`internal/configstore`, `internal/pubsub`):
+  every change is a new versioned document in MongoDB; Redis only announces
+  the version. Instances refresh after a random jitter, and poll the latest
+  version so a lost message is caught (and counted) within one poll interval.
+- **Exposure logger** (`internal/exposure`): non-blocking, batched async writes
+  of exposures and metric events to ClickHouse (or memory for tests).
+- **Readouts** (`internal/stats`, `internal/analysis`): per arm, the
+  **CUPED-adjusted difference with a Welch 95% CI** and the lift, plus
+  guardrail non-inferiority checks. A readout is marked **final only when
+  every arm reaches the planned sample size** (`plannedN`); before that it
+  carries a "not final" warning, since reading a fixed-horizon test early
+  inflates false positives (measured below). Exposed as
+  `GET /results/{exp}` and as a server-sent-events stream.
+- **Simulation** (`internal/sim`): thousands of A/A and A/B experiments through
+  the real assigner and statistics, measuring false-positive rate, the cost of
+  peeking, power and CUPED's variance reduction. Output lands in `results/`.
+- **API gateway** (`gateway/`): Apigee X in front of a private Cloud Run
+  service: OpenAPI 3 spec, API keys and products (free / pro tiers, plus one
+  product per admin role), OAuth 2.0 client credentials with per-route scope
+  checks, spike arrest and quota, a response cache on readouts, uniform JSON
+  errors and SSE pass-through. See [gateway/README.md](gateway/README.md).
 
-## Resume bullets (measured, see RESULTS.md)
+## How a change reaches users
 
-- Hash-based bucketing, layered mutually-exclusive experiments, universal-control
-  holdout; config pushed via pub/sub (Redis adapter + in-process bus, polling
-  fallback); assignment ~160 ns/unit.
-- Exposures -> ClickHouse (76k rows batched in 0.3 s, readout query 82 ms on 19k
-  units); CUPED variance reduction (**35.3%** with pre/post correlation 0.59;
-  standard error 19.5% smaller, i.e. the same precision from ~35% fewer users);
-  always-valid sequential tests (mSPRT) for safe early stopping.
-- **5,000 simulated A/A tests** (x3 seeds) verify the false-positive rate <= 5%:
-  fixed-horizon read once **5.2%**, mSPRT read at every one of 20 peeks
-  **1.3%**, while the naive fixed-horizon test read at the same 20 peeks reaches
-  **24.7%**. Sample-ratio-mismatch alarms fire on 0.10% of healthy splits (as
-  designed for p < 0.001) and on every injected 10% exposure loss; guardrail
-  metrics use non-inferiority bounds.
-- Grounded in running server-driven A/B experiments in production at SpeakX
-  (no code from there; the layer/holdout/bucket design mirrors that setup).
+```
+admin panel ──HTTPS──> Apigee (API key + token scope) ──> admin API
+                                                           │ 1. read latest config from MongoDB
+                                                           │ 2. check revision, apply the action
+                                                           │ 3. save as version N+1 with the change record
+                                                           │ 4. publish "version N+1" on Redis
+every instance <── Redis ──┘ waits 0-jitter, reads MongoDB, swaps its in-memory config
+               <── poll ───  every -poll interval: is there a version newer than mine?
+```
 
-## Build, run, test (5 commands)
+Instances answer `/assign` from memory, so MongoDB is not on the request
+path. If saving succeeds but the Redis publish fails, the change still counts
+(the response says `announced: false`); instances pick it up at their next
+poll.
+
+## Serving rule
+
+| Status    | Units in an arm get     | Universal control gets | Exposure logged |
+|-----------|-------------------------|------------------------|-----------------|
+| ready     | no answer (app fallback) | no answer             | no              |
+| running   | their arm's behaviour   | baseline               | yes (arms only) |
+| paused    | baseline                | baseline               | no              |
+| scaled    | winner                  | baseline               | no              |
+| graduated | winner                  | winner                 | no              |
+| killed    | baseline                | baseline               | no              |
+| cancelled | no answer               | no answer              | no              |
+
+The **baseline** is control's behaviour when the experiment was registered,
+and control can never be changed, so a kill is always a true rollback, even
+after scaling. Scaling needs a winner that some arm receives right now.
+
+**Ramping with arms.** To start small, register 4 arms and give only arm A the
+new behaviour (25% of non-holdout traffic), then set B and C to it as
+confidence grows. Units never change arm; only what their arm receives does.
+A **reshuffle** (new salt) re-deals everyone and is the only action that moves
+units; the response warns that results before and after cannot be combined.
+
+## Roles
+
+| Scope               | Actions                                  | viewer | editor | lifecycle_admin |
+|---------------------|------------------------------------------|:------:|:------:|:---------------:|
+| `experiments.read`  | list, get, history                       | yes    | yes    | yes             |
+| `experiments.write` | register, edit (while ready), cancel     |        | yes    | yes             |
+| `experiments.start` | start                                    |        |        | yes             |
+| `experiments.arms`  | set an arm's behaviour, pause, resume, reshuffle |  |        | yes             |
+| `experiments.scale` | scale, graduate                          |        |        | yes             |
+| `experiments.kill`  | kill                                     |        |        | yes             |
+
+Where roles live: in **Apigee**, as API products (`exp-admin-viewer`,
+`exp-admin-editor`, `exp-admin-lifecycle`); each admin-panel client is an app
+subscribed to one of them. Apigee verifies the bearer token's scope on each
+route and forwards `X-Client-App` and `X-Scopes`; the backend checks the scope
+again (`-auth gateway`) and records the client in the change history. Locally,
+`-auth tokens` reads a JSON file of bearer tokens and roles
+(`examples/dev-tokens.json`). MongoDB stores experiments and their history,
+never roles.
+
+## Build, run, test
 
 ```sh
 make build            # bin/expctl
 make test             # go test ./...  (in-memory paths; no Docker needed)
-make simulate         # reproduces results/ (5000 A/A + 5000 A/B, two horizons, ~20 s)
+make simulate         # reproduces results/simulation.json and the plots
 make demo             # starts ClickHouse in Docker, loads 40k units, analyses there
 make test-integration # same tests with the ClickHouse + Redis adapters exercised
-MONGO_URI=mongodb://localhost:27017 go test ./internal/configstore/   # shared config store tests
+MONGO_URI=mongodb://localhost:27017 go test ./internal/configstore/   # config store tests
 ```
 
 Several instances that share config: give each one the same `-mongo` (or
-`$MONGO_URI`) and `-redis`, e.g. `./bin/expctl serve -addr :8089 -mongo mongodb://localhost:27017 -redis 127.0.0.1:6379`
-(`-poll 3s` and `-jitter 1s` are the defaults). Without `-mongo` the config lives
-in one process only.
+`$MONGO_URI`) and `-redis`; run serving-only instances with `-admin=false`.
 
-Serve the API: `make serve` (or `./bin/expctl serve` for all in-memory), then
+Serve the API with `make serve` (or `./bin/expctl serve -auth-tokens examples/dev-tokens.json`), then:
 
 ```sh
 curl 'localhost:8089/assign?unit=user-42'
-curl -X POST localhost:8089/exposure -d '{"unit":"user-42","exp":"monthly_price","variant":"p399"}'
+curl -X POST localhost:8089/exposure -d '{"unit":"user-42","exp":"monthly_price","variant":"A"}'
 curl -X POST localhost:8089/metric   -d '{"unit":"user-42","metric":"lessons","value":3}'
-curl 'localhost:8089/results/monthly_price?metric=lessons&guardrail=latency_ms:10:lower'
-curl -X PUT localhost:8089/config -d @config.json   # version 0 = auto-bump; every SDK refreshes
-curl -N 'localhost:8089/results/monthly_price/stream?metric=lessons&interval=1s&max=5'   # SSE readouts
-curl localhost:8089/internal/sync                    # this instance: config version, push/poll counts, missed pushes
+curl 'localhost:8089/results/monthly_price?metric=lessons&plannedN=4000&guardrail=latency_ms:10:lower'
+curl -N 'localhost:8089/results/monthly_price/stream?metric=lessons&interval=1s&max=5'
+
+E='Authorization: Bearer dev-editor-token'; A='Authorization: Bearer dev-admin-token'
+curl -X POST localhost:8089/admin/experiments -H "$E" -d '{"key":"home_screen","layer":"onboarding","arms":4,
+     "serve":{"control":"old_home","A":"new_home","B":"old_home","C":"old_home"},"reason":"new home screen, 25% first"}'
+curl -X POST localhost:8089/admin/experiments/home_screen/start -H "$E" -d '{"revision":1,"reason":"go"}'   # 403: editors cannot start
+curl -X POST localhost:8089/admin/experiments/home_screen/start -H "$A" -d '{"revision":1,"reason":"go"}'
+curl -X POST localhost:8089/admin/experiments/home_screen/arms  -H "$A" -H 'Idempotency-Key: ramp-b' \
+     -d '{"revision":2,"reason":"ramp to 50%","arm":"B","behaviour":"new_home"}'
+curl -X POST localhost:8089/admin/experiments/home_screen/kill  -H "$A" -d '{"revision":3,"reason":"crash rate up"}'
+curl localhost:8089/admin/experiments/home_screen/history -H "$E"
+curl localhost:8089/internal/sync      # this instance: config version, push/poll counts, missed pushes
 ```
 
 ## Design notes
 
-**Why layers instead of one global bucket space.** With one space, every
-experiment competes for the same buckets, and a 50% test blocks half the
-population for everyone else. Layers give each product area its own 10,000
-buckets: experiments inside a layer are mutually exclusive (config validation
-rejects overlapping ranges), and because each layer hashes with its own salt a
-unit's bucket in `onboarding` is independent of its bucket in `pricing`, so
-experiments in different layers can run at full traffic without interacting
-(`TestLayersHoldoutAndOrthogonality` measures the joint share at 25% for two 50%
-experiments).
+**Arms instead of bucket ranges.** An earlier version gave each experiment a
+range of a layer's 10,000 buckets plus weighted variants. Changing a range or
+a weight silently moved people between groups, which corrupts the exposure
+history. With a fixed number of equal arms the grouping is decided once by the
+salt; all later changes edit what an arm receives. Two or four arms keeps the
+split equal, which keeps each comparison against control simple.
 
-**Variant hash separate from the layer hash.** The arm is chosen with
-`hash(expKey/salt, unit)`, not from the position inside the bucket range.
-Ramping an experiment from 10% to 50% then keeps every already-assigned unit in
-the same arm (`TestVariantWeightsAndRampStability`); otherwise ramp-ups would
-silently re-randomise people and break the exposure history.
+**Experiments are independent.** Each experiment hashes with its own salt
+under its layer's salt, so a unit's arm in one experiment says nothing about
+its arm in another (`TestExperimentsAreIndependent`). Layers group experiments
+by product area and give the hash a namespace.
 
 **Universal control.** A holdout salt picks `bps/10000` of units before any
-layer is consulted; they get an empty assignment list and are never exposed.
-They are the only clean baseline for the cumulative effect of everything that
-shipped, which is why the holdout is global and not per layer.
+experiment is consulted. They keep the baseline of every experiment until it
+graduates, which makes them the clean baseline for the cumulative effect of
+everything shipped. They are never logged as exposures.
 
-**Shared store, push + poll.** Every published config is a new document in
-MongoDB (`internal/configstore`) whose `_id` is its version, so two
-publishers cannot both take version 8 (the loser gets a duplicate-key error
-and retries as 9) and the history doubles as an audit log. Redis carries only
-the version number. Each instance keeps the config in memory and answers
-`/assign` from there without touching Mongo, so all instances on the same
-version give the same answer for a unit. On an announcement newer than what
-it holds, an instance waits a random jitter (default up to 1 s, coalescing
-repeats) and then reads Mongo, so a fleet does not hit it at once. Every
-poll interval (default 3 s) it reads only the latest `_id` from the index and
-fetches the document only when it is newer: that bounds the delay when
-pub/sub fails. If polling finds a version that no announcement delivered
-within a grace period, the instance counts a missed push and flags pub/sub as
-suspect (`GET /internal/sync`). A single global version counter is used
-instead of a sum of per-experiment versions, which can stay unchanged across
-two edits. The subscription is opened before the initial fetch so a publish
-in between is not missed (that race showed up as a flaky test and was fixed by
-reordering).
+**Optimistic changes, not locks.** Every admin action reads the latest config,
+applies the change to a copy, and saves it as exactly `current + 1`. MongoDB's
+unique `_id` makes the second of two racing saves fail; the service then
+re-reads and, if the change was to a different experiment, re-applies it on
+top (up to 8 times). Two people changing the same experiment are separated by
+the revision check instead: the slower one gets 409 with the current revision.
+A unique index on the idempotency key makes a retried request return the
+first result.
 
-**Exposure, not assignment, is logged.** Assignment is pure and stateless;
-what goes to ClickHouse is the moment a variant actually affected the unit. A
-unit assigned to B that never reached the changed screen would otherwise
-dilute B's effect. The ClickHouse readout takes `argMin(variant, ts)` per unit so
-a double-logged unit counts once, with its first arm.
+**Exposure, not assignment, is logged.** Assignment is pure; what goes to
+ClickHouse is the moment an arm actually affected the unit, and only while the
+experiment is running (`tracked`). The readout takes the first exposure per
+unit so a double-logged unit counts once.
 
-**SRM before anything else.** A sample ratio that disagrees with the
-configured weights means the exposed population is not a random split (lost
-logs in one arm, crashes, bots, redirects); the readout prints a warning on
-top and the threshold is strict (p < 0.001) so it fires on real bugs rather than
-noise. On healthy splits it fires 0.10% of the time, as the threshold implies.
+**Fixed horizon with a planned sample.** The readout is a fixed-horizon Welch
+test on CUPED-adjusted outcomes. The simulation shows why the planned sample
+matters: reading the same test at every one of 20 peeks and stopping at the
+first p < 0.05 gives about a 25% false-positive rate instead of 5%, so
+readouts before `plannedN` carry a "not final" warning.
 
 **CUPED on running sums.** `theta = cov(pre, post)/var(pre)` is estimated on the
 pooled sample so it cannot depend on the arm; the adjusted outcome's sums are
-derived algebraically from the raw per-arm sums (`stats.AdjustedRunning`), which
-lets the simulation run CUPED at every peek in O(1) and lets the analysis
-service avoid a second pass over the rows.
-
-**mSPRT.** The likelihood ratio with a N(0, tau^2) mixture over the effect is a
-non-negative martingale with mean 1 under H0, so Ville's inequality bounds the
-probability it ever exceeds 1/alpha by alpha. The always-valid p-value is the
-running minimum of 1/Lambda, hence monotone and valid at any stopping time.
-`TestMSPRTMatchesClosedForm` checks the general unequal-n form reduces to the
-paper's equal-n formula. The price of validity is power at a fixed horizon
-(64% vs 89% for the same 4,000 users) and a conservative realised error (1.3%);
-with a longer horizon mSPRT catches up (94.5% at 8,000 users) and stops early
-on average (at 43-59% of the horizon). `tau` only affects power: set it near
-the effect size you care about.
+derived from the raw per-arm sums (`stats.AdjustedRunning`), so the simulation
+runs CUPED at every peek in O(1).
 
 ## Layout
 
 ```
 cmd/expctl              CLI: serve, simulate, demo, assign
-cmd/gwload              open-loop load generator for the gateway (status mix, latency percentiles)
-internal/assign         hash, config + validation, evaluate, SDK client (push+poll), publisher
+cmd/gwload              open-loop load generator for the gateway
+internal/assign         hash, config + validation, serving rule, lifecycle, SDK client (push+poll)
+internal/admin          admin service: revision checks, idempotency, retries, change history
+internal/auth           scopes, roles, gateway-header and bearer-token authenticators
+internal/api            HTTP API: assign, exposure, metric, results (+SSE), admin routes
 internal/pubsub         Bus interface, in-process bus, Redis adapter
-internal/configstore    shared, versioned config store in MongoDB (Source, VersionSource, Store)
-internal/exposure       Exposure/Metric types, batched async Logger, Memory and ClickHouse sinks/stores
-internal/stats          Running sums, Welch, CUPED, mSPRT, SRM, guardrail
+internal/configstore    versioned config + change history in MongoDB
+internal/exposure       Exposure/Metric types, batched async Logger, Memory and ClickHouse stores
+internal/stats          running sums, Welch, CUPED, guardrail
 internal/analysis       experiment readout over a Store
 internal/sim            A/A and A/B simulation with peeking
 internal/plot           PNG figures (gonum/plot)
-results/                simulation.json, clickhouse_demo.json, *.png, horizon8000/
+examples/               local dev bearer tokens
+results/                simulation.json, clickhouse_demo.json, *.png
 gateway/                Apigee X proxies, OpenAPI spec, deploy / smoke / load-test scripts
 ```
 
