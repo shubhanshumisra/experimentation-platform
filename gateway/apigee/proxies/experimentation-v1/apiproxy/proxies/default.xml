@@ -116,7 +116,7 @@
     </Flow>
     <Flow name="adminArms">
       <Description>Change an arm's behaviour, pause, resume, reshuffle: experiments.arms.</Description>
-      <Condition>((proxy.pathsuffix MatchesPath "/admin/experiments/*/arms") or (proxy.pathsuffix MatchesPath "/admin/experiments/*/pause") or (proxy.pathsuffix MatchesPath "/admin/experiments/*/resume") or (proxy.pathsuffix MatchesPath "/admin/experiments/*/reshuffle")) and (request.verb = "POST")</Condition>
+      <Condition>(proxy.pathsuffix ~~ "/admin/experiments/[^/]+/(arms|pause|resume|reshuffle)") and (request.verb = "POST")</Condition>
       <Request>
         <Step><Name>OA-VerifyArms</Name></Step>
         <Step><Name>AM-ForwardScopes</Name></Step>
@@ -126,7 +126,7 @@
     </Flow>
     <Flow name="adminScale">
       <Description>Scale or graduate: experiments.scale.</Description>
-      <Condition>((proxy.pathsuffix MatchesPath "/admin/experiments/*/scale") or (proxy.pathsuffix MatchesPath "/admin/experiments/*/graduate")) and (request.verb = "POST")</Condition>
+      <Condition>(proxy.pathsuffix ~~ "/admin/experiments/[^/]+/(scale|graduate)") and (request.verb = "POST")</Condition>
       <Request>
         <Step><Name>OA-VerifyScale</Name></Step>
         <Step><Name>AM-ForwardScopes</Name></Step>

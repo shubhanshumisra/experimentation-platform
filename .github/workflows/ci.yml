@@ -68,6 +68,8 @@ jobs:
       - run: ./bin/expctl simulate -n 5000 -users 4000 -peek 200 -effect 0.3 -seed 2042 -out results/seed2042
       - run: ./bin/expctl simulate -n 5000 -users 8000 -peek 200 -effect 0.3 -seed 42 -out results/horizon8000
       - run: ./bin/expctl demo -clickhouse 127.0.0.1:19000 -users 40000 -out results/clickhouse_demo.json
+      - run: go test -run xxx -bench Evaluate -benchmem -count=3 ./internal/assign/ | tee results/bench_evaluate.txt
+      - run: grep -m1 "model name" /proc/cpuinfo | tee -a results/bench_evaluate.txt
       - uses: actions/upload-artifact@v4
         with:
           name: results

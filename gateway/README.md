@@ -13,7 +13,7 @@ backend uses.
 ```
 client ──HTTPS──> Apigee X  (env group host, basePath /v1/exp)
                    │  VerifyAPIKey -> SpikeArrest -> Quota      (every call except /healthz)
-                   │  OAuthV2 VerifyAccessToken scope=config.write  (PUT /config only)
+                   │  OAuthV2 VerifyAccessToken, one scope per admin route (/admin/experiments/...)
                    │  ResponseCache 5 s                          (GET /results/{exp})
                    │  EventFlow, separate "sse" target           (GET /results/{exp}/stream)
                    └──HTTPS + Google ID token (proxy service account)──> Cloud Run (private, run.invoker)
@@ -29,8 +29,8 @@ apigee/proxies/experimentation-oauth/     token endpoint: OAuthV2 GenerateAccess
 scripts/common.ps1                        settings (project, region, org, env) and API helpers
 scripts/1-deploy-backend.ps1              Cloud Run deploy from source, private, + proxy service account
 scripts/2-deploy-proxies.ps1              bundle, import revisions, deploy with the service account
-scripts/3-setup-products.ps1              API products exp-free / exp-pro, developer, two apps, keys
-scripts/4-smoke-test.ps1                  15 end-to-end checks (auth, scopes, cache, SSE, 404, private backend)
+scripts/3-setup-products.ps1              API products (2 tiers + 3 admin roles), developer, five apps, keys
+scripts/4-smoke-test.ps1                  end-to-end checks (keys, admin roles and scopes, revisions, idempotency, cache, SSE, 404, private backend)
 scripts/5-load-test.ps1                   offers more load than each tier allows (uses cmd/gwload)
 ```
 
@@ -41,9 +41,10 @@ scripts/5-load-test.ps1                   offers more load than each tier allows
 | `VA-VerifyKey` (VerifyAPIKey) | PreFlow, all but `/healthz` | Key from `x-api-key`; identifies the developer app and its API product |
 | `SA-PerApp` (SpikeArrest) | PreFlow | Per-app burst limit; rate read from the product attribute `spike_rate` (5ps free, 50ps pro) |
 | `Q-ProductQuota` (Quota) | PreFlow | Per-app requests per minute from the product (60 free, 600 pro); distributed and synchronous |
-| `AM-StripCredentials` | PreFlow | Removes the key before the backend; adds `X-Client-App` and `X-Api-Product` instead |
-| `OA-VerifyConfigWrite` (OAuthV2) | `putConfig` flow | Bearer token must carry scope `config.write` (only the pro product grants it) |
-| `AM-StripAuthorization` | `putConfig` flow | Client token stops at the gateway; Apigee sends its own Google ID token to Cloud Run |
+| `AM-StripCredentials` | PreFlow | Removes the key and any client-sent `X-Scopes` before the backend; adds `X-Client-App` and `X-Api-Product` instead |
+| `OA-VerifyRead`, `-Write`, `-Start`, `-Arms`, `-Scale`, `-Kill` (OAuthV2) | admin flows | Bearer token must carry the one scope that route needs (`experiments.read` ... `experiments.kill`) |
+| `AM-ForwardScopes` | admin flows | After a verified token: `X-Scopes` = the token's scopes, so the backend checks the same scope again and records the app in the change history |
+| `AM-StripAuthorization` | admin flows | Client token stops at the gateway; Apigee sends its own Google ID token to Cloud Run |
 | `RC-Results` (ResponseCache) | `getResults` flow | 5 s cache keyed by path and query string; `Cache-Control: no-cache` skips it; errors not cached |
 | `AM-CacheHitHeader` | PostFlow | `X-Cache-Hit: true/false` so a cache hit is visible to the client |
 | `RF-NotFound` (RaiseFault) | catch-all flow | Unknown path or verb -> 404 JSON, without calling the backend |
@@ -59,9 +60,18 @@ to the Cloud Run URL gets 403 (the smoke test checks this).
 
 **Keys for identity, OAuth for privilege.** Read and ingest calls only need to
 know *which app* is calling (for limits and analytics), so an API key is enough.
-Publishing a config changes what every user sees, so it additionally needs a
-short-lived (30 min) token with an explicit scope, and only the pro product
-can mint that scope.
+Admin actions change what users see, so they also need a short-lived (30 min)
+token carrying the scope of that action. Roles are API products:
+`exp-admin-viewer` (read), `exp-admin-editor` (+ write: register, edit, cancel)
+and `exp-admin-lifecycle` (+ start, arms, scale, kill). An app can only mint the
+scopes its product grants, so an editor cannot start an experiment even with a
+valid token (403).
+
+**Checked twice.** The backend trusts `X-Scopes` only because Cloud Run is
+private and only the proxy can call it, and the proxy strips any `X-Scopes` a
+client sends. The backend still checks the scope itself, so a misconfigured
+flow fails closed, and it records `X-Client-App` as the actor in the change
+history. Roles are not stored in the backend at all.
 
 **Spike arrest and quota do different jobs.** Spike arrest smooths bursts
 (requests per second) and protects the backend right now; quota is the
@@ -82,7 +92,7 @@ an experiment; dashboards poll it. Results change slowly relative to 5 s, and
 the cache key includes the whole query string, so different metrics or
 guardrails never collide.
 
-**One Cloud Run instance.** The demo backend keeps exposures and config in
+**One Cloud Run instance.** The demo backend (`-auth gateway`) keeps exposures and config in
 memory, so `--max-instances 1` keeps every request on the same data. With the
 ClickHouse and Redis adapters (already in the code) the service is stateless and
 can scale out.

@@ -364,7 +364,7 @@ paths:
       - $ref: "#/components/parameters/ExperimentKey"
     post:
       tags: [admin]
-      summary: Pause: everyone gets the baseline
+      summary: "Pause: everyone gets the baseline"
       description: running -> paused. Arms and salt are kept, so resume restores the same groups.
       operationId: adminPause
       security:
@@ -445,7 +445,7 @@ paths:
       - $ref: "#/components/parameters/ExperimentKey"
     post:
       tags: [admin]
-      summary: Scale: everyone but universal control gets the winner
+      summary: "Scale: everyone but universal control gets the winner"
       description: running -> scaled. The winner must be a behaviour some arm receives now.
       operationId: adminScale
       security:
@@ -472,7 +472,7 @@ paths:
       - $ref: "#/components/parameters/ExperimentKey"
     post:
       tags: [admin]
-      summary: Graduate: everyone gets the winner
+      summary: "Graduate: everyone gets the winner"
       description: scaled -> graduated (winner optional, must match), or running -> graduated in one step (winner required).
       operationId: adminGraduate
       security:
@@ -499,7 +499,7 @@ paths:
       - $ref: "#/components/parameters/ExperimentKey"
     post:
       tags: [admin]
-      summary: Kill: everyone goes back to the original baseline
+      summary: "Kill: everyone goes back to the original baseline"
       description: running, paused or scaled -> killed. Always a true rollback, universal control included. Cannot be restarted.
       operationId: adminKill
       security:
@@ -735,7 +735,7 @@ components:
       properties:
         unit: { type: string, minLength: 1 }
         exp: { type: string, minLength: 1 }
-        variant: { type: string, minLength: 1, description: The arm (control, A, B, C) }
+        variant: { type: string, minLength: 1, description: "The arm: control, A, B or C" }
         layer: { type: string }
         ts: { type: string, format: date-time }
     Metric:
