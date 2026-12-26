@@ -36,19 +36,6 @@ func TestEveryActionHasAScopeAndRolesAreNested(t *testing.T) {
 	}
 }
 
-func TestGateway(t *testing.T) {
-	r := httptest.NewRequest("GET", "/admin/experiments", nil)
-	if _, err := (Gateway{}).Authenticate(r); !errors.Is(err, ErrUnauthenticated) {
-		t.Fatalf("no headers: %v", err)
-	}
-	r.Header.Set(HeaderClient, "admin-lifecycle")
-	r.Header.Set(HeaderScopes, "experiments.read experiments.kill")
-	p, err := (Gateway{}).Authenticate(r)
-	if err != nil || p.Client != "admin-lifecycle" || !p.Has(ScopeKill) || p.Has(ScopeScale) {
-		t.Fatalf("%+v %v", p, err)
-	}
-}
-
 func TestTokens(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tokens.json")
 	os.WriteFile(path, []byte(`{"tok-ed":{"client":"panel-editor","role":"editor"}}`), 0o600)

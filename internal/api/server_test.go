@@ -16,7 +16,6 @@ import (
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/admin"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/assign"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/auth"
-	"github.com/shubhanshumishra/n13-experimentation-platform/internal/exposure"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/pubsub"
 )
 
@@ -44,12 +43,10 @@ func newServer(t *testing.T) (*Server, *httptest.Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mem := exposure.NewMemory()
-	logger := exposure.NewLogger(mem, exposure.LoggerOptions{BatchSize: 10, FlushInterval: 5 * time.Millisecond})
-	s := &Server{Client: client, Logger: logger, Store: mem, Auth: testTokens,
+	s := &Server{Client: client, Auth: testTokens,
 		Admin: &admin.Service{Store: store, Publisher: assign.NewPublisher(nil, bus)}}
 	ts := httptest.NewServer(s.Handler())
-	t.Cleanup(func() { ts.Close(); logger.Close(); client.Close() })
+	t.Cleanup(func() { ts.Close(); client.Close() })
 	return s, ts
 }
 
@@ -248,50 +245,8 @@ func TestServingOnlyInstanceHasNoAdminAPI(t *testing.T) {
 	}
 }
 
-func TestExposureMetricResults(t *testing.T) {
-	s, ts := newServer(t)
-	seedExposures(t, s, ts, 400)
-	if code := send(t, http.MethodPost, ts.URL+"/exposure", map[string]string{"unit": "x"}); code != 400 {
-		t.Fatal("incomplete exposure accepted")
-	}
-	var out map[string]any
-	if code := get(t, ts.URL+"/results/e?metric=m&plannedN=100&guardrail=m:1:higher", &out); code != 200 {
-		t.Fatalf("results: %d %v", code, out)
-	}
-	arms, _ := out["arms"].([]any)
-	if len(arms) != 1 || out["final"] != true || out["controlN"] == nil {
-		t.Fatalf("readout %v", out)
-	}
-	if arm := arms[0].(map[string]any); arm["arm"] != "A" || arm["behaviour"] != "new" || arm["cupedWelch"] == nil {
-		t.Fatalf("arm readout %v", arm)
-	}
-	for _, q := range []string{"/results/e", "/results/e?metric=m&guardrail=bad", "/results/e?metric=m&plannedN=x"} {
-		if code := get(t, ts.URL+q, nil); code != 400 {
-			t.Fatalf("%s accepted", q)
-		}
-	}
-}
-
 // sseEvent is one parsed server-sent event.
 type sseEvent struct{ id, event, data string }
-
-func seedExposures(t *testing.T, s *Server, ts *httptest.Server, n int) {
-	t.Helper()
-	for i := 0; i < n; i++ {
-		u := fmt.Sprintf("u%d", i)
-		a, ok := s.Client.Config().Assign("e", u)
-		if !ok || !a.Tracked {
-			continue
-		}
-		if code := send(t, http.MethodPost, ts.URL+"/exposure", exposure.Exposure{Unit: u, Exp: "e", Variant: a.Arm}); code != 202 {
-			t.Fatal(code)
-		}
-		if code := send(t, http.MethodPost, ts.URL+"/metric", exposure.Metric{Unit: u, Metric: "m", Value: float64(i % 5)}); code != 202 {
-			t.Fatal(code)
-		}
-	}
-	time.Sleep(30 * time.Millisecond) // let the logger flush
-}
 
 // openStream opens GET /config/stream on srv with optional Last-Event-ID.
 func openStream(t *testing.T, ctx context.Context, url, lastID string) (*http.Response, *bufio.Scanner) {

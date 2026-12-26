@@ -1,9 +1,8 @@
-// Package auth is the backend half of the admin API's role-based access
-// control. Roles and their scopes are defined once (Roles); in production
-// they live in Apigee as API products, each granting the OAuth scopes of one
-// role. Apigee checks the scope on every admin path, then forwards the
-// verified scopes and the calling app to the backend, which checks again
-// here. Neither the roles nor the grants are stored in our database.
+// Package auth is the admin API's role-based access control. Roles and their
+// scopes are defined once (Roles). A caller presents a bearer token; the token
+// maps to a client name and one role, and every admin route checks the one
+// scope it needs. Neither roles nor grants are stored in the database: they
+// come from a tokens file mounted at start-up (a secret in production).
 package auth
 
 import (
@@ -17,7 +16,7 @@ import (
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/assign"
 )
 
-// OAuth scopes of the admin API.
+// Scopes of the admin API.
 const (
 	ScopeRead  = "experiments.read"  // list experiments, read history
 	ScopeWrite = "experiments.write" // register, edit while ready, cancel
@@ -27,8 +26,7 @@ const (
 	ScopeKill  = "experiments.kill"  // kill
 )
 
-// Roles maps each role to its scopes. gateway/scripts/3-setup-products.ps1
-// creates one Apigee API product per role with exactly these scopes.
+// Roles maps each role to its scopes. Each role includes the ones below it.
 var Roles = map[string][]string{
 	"viewer":          {ScopeRead},
 	"editor":          {ScopeRead, ScopeWrite},
@@ -69,39 +67,14 @@ type Authenticator interface {
 	Authenticate(r *http.Request) (Principal, error)
 }
 
-// Headers set by Apigee after it verifies the token. The proxy removes any
-// client-sent copies first (AM-StripCredentials).
-const (
-	HeaderClient = "X-Client-App"
-	HeaderScopes = "X-Scopes"
-)
-
-// Gateway trusts the identity Apigee forwards. Use it only when the backend
-// is reachable through Apigee alone (Cloud Run accepts only the proxy's
-// Google ID token), or anyone could send these headers.
-type Gateway struct{}
-
-func (Gateway) Authenticate(r *http.Request) (Principal, error) {
-	client := r.Header.Get(HeaderClient)
-	scopes := r.Header.Get(HeaderScopes)
-	if client == "" || scopes == "" {
-		return Principal{}, ErrUnauthenticated
-	}
-	p := Principal{Client: client, Scopes: map[string]bool{}}
-	for _, s := range strings.Fields(scopes) {
-		p.Scopes[s] = true
-	}
-	return p, nil
-}
-
 // TokenGrant is one entry of a local tokens file.
 type TokenGrant struct {
 	Client string `json:"client"`
 	Role   string `json:"role"`
 }
 
-// Tokens authenticates "Authorization: Bearer <token>" against a fixed map,
-// for running the admin API without Apigee (local development, tests).
+// Tokens authenticates "Authorization: Bearer <token>" against a fixed map
+// loaded from a tokens file.
 type Tokens map[string]TokenGrant
 
 // LoadTokens reads a JSON object of token -> {client, role}.

@@ -1,0 +1,5 @@
+# /healthz and GET /config take no input and need no credentials, so they have no 4xx response.
+openapi/experimentation-api.yaml:
+  operation-4xx-response:
+    - '#/paths/~1healthz/get/responses'
+    - '#/paths/~1config/get/responses'

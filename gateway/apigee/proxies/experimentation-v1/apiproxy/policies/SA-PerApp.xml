@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<SpikeArrest continueOnError="false" enabled="true" name="SA-PerApp">
-  <DisplayName>SA-PerApp</DisplayName>
-  <!-- Per-app burst limit from the API product's spike_rate attribute (5ps free, 50ps pro). -->
-  <Identifier ref="client_id"/>
-  <Rate ref="verifyapikey.VA-VerifyKey.apiproduct.spike_rate">5ps</Rate>
-  <UseEffectiveCount>true</UseEffectiveCount>
-</SpikeArrest>

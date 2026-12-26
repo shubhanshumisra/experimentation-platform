@@ -1,4 +1,0 @@
-# /healthz is unauthenticated and takes no input, so it has no 4xx response.
-openapi/experimentation-api.yaml:
-  operation-4xx-response:
-    - '#/paths/~1healthz/get/responses'

@@ -1,29 +1,22 @@
-// Package api is the small HTTP surface: assignment, exposure/metric
-// ingestion, experiment results and the admin (control-plane) API.
+// Package api is the small HTTP surface: assignment, the config (polled or
+// pushed over server-sent events) and the admin (control-plane) API.
 package api
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/admin"
-	"github.com/shubhanshumishra/n13-experimentation-platform/internal/analysis"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/assign"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/auth"
-	"github.com/shubhanshumishra/n13-experimentation-platform/internal/exposure"
 )
 
-// Server wires the components. Store may be the memory sink or ClickHouse.
+// Server wires the components.
 // Admin and Auth are set only on instances that serve the admin API; serving
 // instances leave them nil and only read config.
 type Server struct {
 	Client *assign.Client
-	Logger *exposure.Logger
-	Store  exposure.Store
 	Admin  *admin.Service
 	Auth   auth.Authenticator
 	// Heartbeat is the idle interval of /config/stream (0 = DefaultHeartbeat).
@@ -39,11 +32,8 @@ func (s *Server) Handler() http.Handler {
 	if s.Admin != nil && s.Auth != nil {
 		s.adminRoutes(mux)
 	}
-	mux.HandleFunc("POST /exposure", s.exposure)
-	mux.HandleFunc("POST /metric", s.metric)
-	mux.HandleFunc("GET /results/{exp}", s.results)
-	// Not published through Apigee (unmatched paths get RF-NotFound there):
-	// operators call it on an instance to see how it keeps its config in sync.
+	// For operators: how this instance keeps its config in sync. Keep it off
+	// the public route of any load balancer in front of the service.
 	mux.HandleFunc("GET /internal/sync", s.syncStatus)
 	return mux
 }
@@ -87,81 +77,3 @@ func (s *Server) getConfig(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) syncStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, s.Client.Stats())
 }
-
-func (s *Server) exposure(w http.ResponseWriter, r *http.Request) {
-	var e exposure.Exposure
-	if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	if e.Unit == "" || e.Exp == "" || e.Variant == "" {
-		writeJSON(w, 400, map[string]string{"error": "unit, exp, variant are required"})
-		return
-	}
-	s.Logger.LogExposure(e)
-	w.WriteHeader(http.StatusAccepted)
-}
-
-func (s *Server) metric(w http.ResponseWriter, r *http.Request) {
-	var m exposure.Metric
-	if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	if m.Unit == "" || m.Metric == "" {
-		writeJSON(w, 400, map[string]string{"error": "unit and metric are required"})
-		return
-	}
-	s.Logger.LogMetric(m)
-	w.WriteHeader(http.StatusAccepted)
-}
-
-// parseResultsRequest reads the query of /results/{exp}:
-//
-//	?metric=M&alpha=0.05&plannedN=5000
-//	&guardrail=latency_ms:50:lower  (metric:margin:higher|lower, repeatable)
-func parseResultsRequest(r *http.Request) (analysis.Request, error) {
-	q := r.URL.Query()
-	req := analysis.Request{Experiment: r.PathValue("exp"), Metric: q.Get("metric")}
-	if req.Metric == "" {
-		return req, errors.New("metric is required")
-	}
-	req.Alpha, _ = strconv.ParseFloat(q.Get("alpha"), 64)
-	if v := q.Get("plannedN"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 2 {
-			return req, errors.New("plannedN must be an integer of at least 2 (units per arm)")
-		}
-		req.PlannedN = n
-	}
-	for _, g := range q["guardrail"] {
-		spec, err := analysis.ParseGuardrail(g)
-		if err != nil {
-			return req, err
-		}
-		req.Guardrails = append(req.Guardrails, spec)
-	}
-	return req, nil
-}
-
-func (s *Server) analyze(ctx context.Context, req analysis.Request) (*analysis.Result, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	return analysis.Analyze(ctx, s.Store, s.Client.Config(), req)
-}
-
-// GET /results/{exp}?metric=M... (see parseResultsRequest)
-func (s *Server) results(w http.ResponseWriter, r *http.Request) {
-	req, err := parseResultsRequest(r)
-	if err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	res, err := s.analyze(r.Context(), req)
-	if err != nil {
-		writeErr(w, 400, err)
-		return
-	}
-	writeJSON(w, 200, res)
-}
-

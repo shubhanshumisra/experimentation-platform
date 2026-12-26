@@ -1,5 +1,3 @@
 .git
 bin/
-results/
-gateway/
 *.md

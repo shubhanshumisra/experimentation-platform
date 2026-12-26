@@ -10,8 +10,8 @@ import (
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/auth"
 )
 
-// adminRoutes mounts the control-plane API. Every route needs one OAuth scope
-// (auth.ScopeFor); Apigee checks the same scope on the same path first.
+// adminRoutes mounts the control-plane API. Every route needs one scope
+// (auth.ScopeFor), granted by the role of the caller's bearer token.
 //
 //	GET  /admin/experiments                     experiments.read
 //	GET  /admin/experiments/{key}               experiments.read

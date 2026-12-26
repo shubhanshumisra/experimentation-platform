@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<OAuthV2 continueOnError="false" enabled="true" name="OA-VerifyWrite">
-  <DisplayName>OA-VerifyWrite</DisplayName>
-  <!-- Bearer token from the experimentation-oauth proxy; the admin flows that use
-       this policy need scope experiments.write (see internal/auth.Roles). -->
-  <Operation>VerifyAccessToken</Operation>
-  <Scope>experiments.write</Scope>
-</OAuthV2>

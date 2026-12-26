@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Javascript continueOnError="true" enabled="true" timeLimit="200" name="JS-QuotaRetryAfter">
-  <DisplayName>JS-QuotaRetryAfter</DisplayName>
-  <!-- Seconds until the quota window resets, for the Retry-After header. -->
-  <ResourceURL>jsc://retry-after.js</ResourceURL>
-</Javascript>

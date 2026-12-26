@@ -1,5 +1,4 @@
-// expctl is the CLI: run the HTTP service, run the A/A simulation, analyse an
-// experiment, or load a demo dataset into ClickHouse and analyse it there.
+// expctl is the CLI: run the HTTP service, or evaluate a unit against a config.
 package main
 
 import (
@@ -13,23 +12,17 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/admin"
-	"github.com/shubhanshumishra/n13-experimentation-platform/internal/analysis"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/api"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/assign"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/auth"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/configstore"
-	"github.com/shubhanshumishra/n13-experimentation-platform/internal/exposure"
-	"github.com/shubhanshumishra/n13-experimentation-platform/internal/plot"
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/pubsub"
-	"github.com/shubhanshumishra/n13-experimentation-platform/internal/sim"
 )
 
 func main() {
@@ -40,10 +33,6 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		err = serve(os.Args[2:])
-	case "simulate":
-		err = simulate(os.Args[2:])
-	case "demo":
-		err = demo(os.Args[2:])
 	case "assign":
 		err = assignCmd(os.Args[2:])
 	default:
@@ -57,9 +46,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: expctl <command> [flags]
-  serve     run the HTTP API (assign, exposure, metric, results, admin)
-  simulate  run n A/A + A/B simulations, write results/*.json and PNGs
-  demo      load a synthetic experiment into ClickHouse and analyse it there
+  serve     run the HTTP API (assign, config, config stream, admin)
   assign    evaluate a unit against a config file`)
 	os.Exit(2)
 }
@@ -86,18 +73,6 @@ func defaultConfig() *assign.Config {
 			exp("monthly_price", "pricing", "s3", "p299", "p399", "p499", "p299"),
 		},
 	}
-}
-
-func openSink(ctx context.Context, ch string) (exposure.Sink, exposure.Store, func(), error) {
-	if ch == "" {
-		m := exposure.NewMemory()
-		return m, m, func() {}, nil
-	}
-	c, err := exposure.OpenClickHouse(ctx, ch, "spo26_n13")
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return c, c, func() { _ = c.Close() }, nil
 }
 
 func openBus(redisAddr string) pubsub.Bus {
@@ -127,7 +102,6 @@ func flagSet(fs *flag.FlagSet, name string) bool {
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", ":8089", "listen address")
-	ch := fs.String("clickhouse", "", "ClickHouse native addr (e.g. 127.0.0.1:19000); empty = in-memory")
 	rd := fs.String("redis", "", "Redis addr for config pub/sub; empty = in-process bus")
 	mg := fs.String("mongo", "", "MongoDB URI for the shared config store (or $MONGO_URI); empty = in-memory, single instance only")
 	mgDB := fs.String("mongo-db", "spo26_n13", "MongoDB database for the config store")
@@ -135,8 +109,7 @@ func serve(args []string) error {
 	jitter := fs.Duration("jitter", time.Second, "max random delay before a pub/sub-triggered config read (spreads the load on the store)")
 	cfgPath := fs.String("config", "", "initial config JSON (default: built-in demo config); with -mongo it only seeds an empty store")
 	adminOn := fs.Bool("admin", true, "serve the admin API (/admin/...); run serving-only instances with -admin=false")
-	authMode := fs.String("auth", "tokens", "admin API authentication: gateway (trust the scopes Apigee forwards) or tokens (-auth-tokens file)")
-	tokensPath := fs.String("auth-tokens", "", "JSON file of bearer token -> {client, role} for -auth tokens (see examples/dev-tokens.json)")
+	tokensPath := fs.String("auth-tokens", "", "JSON file of bearer token -> {client, role} for the admin API (or $AUTH_TOKENS_FILE; see examples/dev-tokens.json)")
 	_ = fs.Parse(args)
 	// Cloud Run (and similar platforms) set PORT; it wins unless -addr was given.
 	if p := os.Getenv("PORT"); p != "" && !flagSet(fs, "addr") {
@@ -144,6 +117,9 @@ func serve(args []string) error {
 	}
 	if *mg == "" {
 		*mg = os.Getenv("MONGO_URI") // keeps credentials out of the command line
+	}
+	if *tokensPath == "" {
+		*tokensPath = os.Getenv("AUTH_TOKENS_FILE") // e.g. a mounted secret
 	}
 	// Cloud Run sends SIGTERM before stopping an instance.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -172,17 +148,9 @@ func serve(args []string) error {
 		return err
 	}
 	defer client.Close()
-	sink, rstore, closeSink, err := openSink(ctx, *ch)
-	if err != nil {
-		return err
-	}
-	defer closeSink()
-	logger := exposure.NewLogger(sink, exposure.LoggerOptions{})
-	defer logger.Close()
-
-	srv := &api.Server{Client: client, Logger: logger, Store: rstore}
+	srv := &api.Server{Client: client}
 	if *adminOn {
-		if srv.Auth, err = openAuth(*authMode, *tokensPath); err != nil {
+		if srv.Auth, err = openAuth(*tokensPath); err != nil {
 			return err
 		}
 		srv.Admin = &admin.Service{Store: store, Publisher: assign.NewPublisher(nil, bus)}
@@ -198,7 +166,7 @@ func serve(args []string) error {
 		defer cancel()
 		_ = hs.Shutdown(sctx)
 	}()
-	slog.Info("listening", "addr", *addr, "clickhouse", *ch != "", "redis", *rd != "",
+	slog.Info("listening", "addr", *addr, "redis", *rd != "",
 		"configStore", srcName, "configVersion", client.Config().Version, "poll", *poll, "jitter", *jitter)
 	if err := hs.ListenAndServe(); err != http.ErrServerClosed {
 		return err
@@ -206,24 +174,19 @@ func serve(args []string) error {
 	return nil
 }
 
-// openAuth picks how the admin API identifies callers.
-func openAuth(mode, tokensPath string) (auth.Authenticator, error) {
-	switch mode {
-	case "gateway":
-		slog.Info("admin API trusts the scopes forwarded by Apigee; the backend must not be reachable any other way")
-		return auth.Gateway{}, nil
-	case "tokens":
-		if tokensPath == "" {
-			return nil, errors.New("the admin API needs -auth-tokens FILE, -auth gateway, or -admin=false")
-		}
-		t, err := auth.LoadTokens(tokensPath)
-		if err != nil {
-			return nil, err
-		}
-		slog.Info("admin API uses local bearer tokens", "file", tokensPath, "tokens", len(t))
-		return t, nil
+// openAuth loads the bearer tokens of the admin API. Each token maps to a
+// client and one role; the role's scopes decide which admin actions it may
+// take (see internal/auth).
+func openAuth(tokensPath string) (auth.Authenticator, error) {
+	if tokensPath == "" {
+		return nil, errors.New("the admin API needs -auth-tokens FILE (or $AUTH_TOKENS_FILE), or run with -admin=false")
 	}
-	return nil, fmt.Errorf("-auth must be gateway or tokens, not %q", mode)
+	t, err := auth.LoadTokens(tokensPath)
+	if err != nil {
+		return nil, err
+	}
+	slog.Info("admin API bearer tokens loaded", "file", tokensPath, "tokens", len(t))
+	return t, nil
 }
 
 // openConfigStore returns the config Source and the store the admin API
@@ -251,139 +214,6 @@ func openConfigStore(ctx context.Context, uri, db string, cfg *assign.Config) (a
 		_ = m.Close(cctx)
 	}
 	return m, m, "mongo", closeFn, nil
-}
-
-func simulate(args []string) error {
-	fs := flag.NewFlagSet("simulate", flag.ExitOnError)
-	d := sim.Defaults()
-	n := fs.Int("n", d.Experiments, "number of simulated experiments per scenario")
-	users := fs.Int("users", d.Users, "users per experiment (both arms)")
-	peek := fs.Int("peek", d.PeekEvery, "peek every k users")
-	effect := fs.Float64("effect", 0.3, "true lift for the power scenario")
-	seed := fs.Uint64("seed", d.Seed, "rng seed")
-	out := fs.String("out", "results", "output directory")
-	_ = fs.Parse(args)
-	if err := os.MkdirAll(*out, 0o755); err != nil {
-		return err
-	}
-	p := d
-	p.Experiments, p.Users, p.PeekEvery, p.Seed = *n, *users, *peek, *seed
-
-	t0 := time.Now()
-	p.Effect = 0
-	aa := sim.Run(p)
-	tAA := time.Since(t0)
-	p.Effect = *effect
-	p.Seed = *seed + 1
-	ab := sim.Run(p)
-	tAB := time.Since(t0) - tAA
-
-	fmt.Printf("A/A  n=%d users=%d peeks=%d  (%.1fs)\n", aa.Params.Experiments, aa.Params.Users, len(aa.PeekN), tAA.Seconds())
-	printRates(aa)
-	fmt.Printf("  CUPED variance reduction: %.1f%% (pre/post corr %.3f); SE %.4f -> %.4f\n",
-		100*aa.CUPEDVarianceReduction, aa.PrePostCorrelation, aa.MeanSE, aa.MeanSECUPED)
-	fmt.Printf("A/B  effect=%.2f  (%.1fs)\n", ab.Params.Effect, tAB.Seconds())
-	printRates(ab)
-
-	if err := writeJSON(filepath.Join(*out, "simulation.json"), map[string]any{
-		"generatedAt": time.Now().Format(time.RFC3339),
-		"aa":          aa, "ab": ab,
-		"durations": map[string]string{"aa": tAA.String(), "ab": tAB.String()},
-	}); err != nil {
-		return err
-	}
-	files, err := plot.All(*out, aa, ab)
-	if err != nil {
-		return err
-	}
-	fmt.Println("wrote", filepath.Join(*out, "simulation.json"), "and", strings.Join(files, ", "))
-	return nil
-}
-
-func printRates(r sim.Report) {
-	row := func(name string, x sim.Rate) {
-		fmt.Printf("  %-22s %6.3f  [%.3f, %.3f]  (%d/%d)\n", name, x.Rate, x.CILow, x.CIHigh, x.Rejections, x.Trials)
-	}
-	row("fixed, read once", r.FixedFinal)
-	row("fixed, stop at first p<a", r.FixedPeeking)
-	row("CUPED, read once", r.CUPEDFixed)
-}
-
-func writeJSON(path string, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, 0o644)
-}
-
-// demo writes a synthetic experiment (exposures + a pre/post metric + a
-// guardrail metric) through the batched logger into ClickHouse, then runs
-// the analysis against ClickHouse and prints the readout.
-func demo(args []string) error {
-	fs := flag.NewFlagSet("demo", flag.ExitOnError)
-	ch := fs.String("clickhouse", "127.0.0.1:19000", "ClickHouse native addr")
-	users := fs.Int("users", 20000, "units to expose")
-	effect := fs.Float64("effect", 0.15, "true lift on the metric for arm A")
-	out := fs.String("out", "results/clickhouse_demo.json", "where to write the readout")
-	_ = fs.Parse(args)
-	ctx := context.Background()
-	c, err := exposure.OpenClickHouse(ctx, *ch, "spo26_n13")
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	if err := c.Truncate(ctx); err != nil {
-		return err
-	}
-	cfg := defaultConfig()
-	logger := exposure.NewLogger(c, exposure.LoggerOptions{BatchSize: 5000})
-	t0 := time.Now()
-	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	p := sim.Defaults()
-	rng := sim.NewRNG(7)
-	exposed := 0
-	for i := 0; i < *users; i++ {
-		unit := fmt.Sprintf("user-%06d", i)
-		a, ok := cfg.Assign("ob_character_intro", unit)
-		if !ok || !a.Tracked {
-			continue // universal control: not part of the comparison
-		}
-		exposed++
-		trait := rng.NormFloat64() * p.SigmaUser
-		pre := p.Mu + trait + rng.NormFloat64()*p.SigmaNoise
-		post := p.Mu + trait + rng.NormFloat64()*p.SigmaNoise
-		lat := 300 + rng.NormFloat64()*40
-		if a.Arm == "A" {
-			post += *effect
-			lat += 5
-		}
-		expTS := base.Add(time.Duration(i) * time.Second)
-		logger.LogMetric(exposure.Metric{Unit: unit, Metric: "lessons", Value: pre, TS: expTS.Add(-24 * time.Hour)})
-		logger.LogExposure(exposure.Exposure{Unit: unit, Exp: a.Experiment, Variant: a.Arm, Layer: a.Layer, TS: expTS})
-		logger.LogMetric(exposure.Metric{Unit: unit, Metric: "lessons", Value: post, TS: expTS.Add(time.Hour)})
-		logger.LogMetric(exposure.Metric{Unit: unit, Metric: "latency_ms", Value: lat, TS: expTS.Add(time.Minute)})
-	}
-	logger.Close()
-	tWrite := time.Since(t0)
-	fmt.Printf("wrote %d exposures + %d metric rows to ClickHouse in %s (dropped %d, flush errors %d)\n",
-		exposed, 3*exposed, tWrite.Round(time.Millisecond), logger.Dropped.Load(), logger.FlushErrs.Load())
-
-	t1 := time.Now()
-	res, err := analysis.Analyze(ctx, c, cfg, analysis.Request{
-		Experiment: "ob_character_intro", Metric: "lessons", PlannedN: 9000,
-		Guardrails: []analysis.GuardrailSpec{{Metric: "latency_ms", Margin: 10, HigherIsBetter: false}},
-	})
-	if err != nil {
-		return err
-	}
-	tRead := time.Since(t1)
-	fmt.Printf("analysis over ClickHouse took %s\n", tRead.Round(time.Millisecond))
-	b, _ := json.MarshalIndent(res, "", "  ")
-	fmt.Println(string(b))
-	return writeJSON(*out, map[string]any{
-		"units": exposed, "writeDuration": tWrite.String(), "analysisDuration": tRead.String(), "result": res,
-	})
 }
 
 func assignCmd(args []string) error {
