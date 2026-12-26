@@ -28,8 +28,7 @@ About 7.6 s per 5,000 experiments on the runner.
 
 - Read once at the planned sample size, the test keeps its 5% error.
 - Read at every one of 20 peeks, it reaches **24.4%**, about 5x. This is why
-  the readout carries a "not final" warning until every arm reaches `plannedN`
-  (and why the live SSE stream is labelled the same way).
+  the readout carries a "not final" warning until every arm reaches `plannedN`.
 - With 8,000 users and 40 peeks (`results/horizon8000/`, seed 42): read once
   5.86% (CI [5.2%, 6.5%]), peeking **30.6%**, CUPED read once 5.1%. More peeks
   inflate the error further.

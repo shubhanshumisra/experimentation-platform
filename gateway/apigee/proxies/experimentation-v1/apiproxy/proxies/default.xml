@@ -76,6 +76,12 @@
       <Request/>
       <Response/>
     </Flow>
+    <Flow name="streamConfig">
+      <Description>Server-sent events that push config changes: never cached; routed to the sse target, whose EventFlow streams it.</Description>
+      <Condition>(proxy.pathsuffix MatchesPath "/config/stream") and (request.verb = "GET")</Condition>
+      <Request/>
+      <Response/>
+    </Flow>
     <Flow name="getConfig">
       <Condition>(proxy.pathsuffix MatchesPath "/config") and (request.verb = "GET")</Condition>
       <Request/>
@@ -184,13 +190,6 @@
       </Request>
       <Response/>
     </Flow>
-    <!-- The stream flow must come before the results flow. -->
-    <Flow name="streamResults">
-      <Description>Server-sent events: never cached; routed to the sse target, whose EventFlow streams it.</Description>
-      <Condition>(proxy.pathsuffix MatchesPath "/results/*/stream") and (request.verb = "GET")</Condition>
-      <Request/>
-      <Response/>
-    </Flow>
     <Flow name="getResults">
       <Condition>(proxy.pathsuffix MatchesPath "/results/*") and (request.verb = "GET")</Condition>
       <Request>
@@ -222,7 +221,7 @@
     <BasePath>/v1/exp</BasePath>
   </HTTPProxyConnection>
   <RouteRule name="sse">
-    <Condition>(proxy.pathsuffix MatchesPath "/results/*/stream") and (request.verb = "GET")</Condition>
+    <Condition>(proxy.pathsuffix MatchesPath "/config/stream") and (request.verb = "GET")</Condition>
     <TargetEndpoint>sse</TargetEndpoint>
   </RouteRule>
   <RouteRule name="default">

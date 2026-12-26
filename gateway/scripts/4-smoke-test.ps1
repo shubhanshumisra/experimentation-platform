@@ -73,9 +73,12 @@ $r2 = Invoke-Http GET $q @($K)
 Check 'results -> 200 readout' ($r1.Code -eq 200 -and $r1.Body -match '"arms"') "$($r1.Code) $($r1.Body)"
 Check 'second identical results call is a cache hit' ($r2.Headers['x-cache-hit'] -eq 'true') "x-cache-hit=$($r2.Headers['x-cache-hit'])"
 
-$r = Invoke-Http GET "$base/results/monthly_price/stream?metric=lessons&interval=300ms&max=3" @($K) -Extra @('-N', '--max-time', '20')
-$events = ([regex]::Matches([string]$r.Body, '(?m)^event: readout')).Count
-Check 'SSE stream -> 3 readout events' ($r.Code -eq 200 -and $r.Headers['content-type'] -like 'text/event-stream*' -and $events -eq 3) "$($r.Code) $($r.Headers['content-type']) events=$events"
+# The config stream sends the current config at once, then stays open (curl stops it).
+$cfgNow = Invoke-Http GET "$base/config" @($K)
+$ver = try { ($cfgNow.Body | ConvertFrom-Json).version } catch { -1 }
+$r = Invoke-Http GET "$base/config/stream" @($K) -Extra @('-N', '--max-time', '5')
+$first = [regex]::Match([string]$r.Body, '(?m)^id: (\d+)\r?\nevent: config')
+Check 'SSE config stream -> current config pushed at once' ($r.Code -eq 200 -and $r.Headers['content-type'] -like 'text/event-stream*' -and $first.Success -and [int64]$first.Groups[1].Value -eq $ver) "$($r.Code) $($r.Headers['content-type']) first=$($first.Groups[1].Value) version=$ver"
 
 # ---- Admin API: RBAC through OAuth scopes ----------------------------------
 # Each admin app asks for the scopes of its role (saved by 3-setup-products.ps1).

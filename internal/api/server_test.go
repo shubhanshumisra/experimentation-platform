@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -274,34 +275,6 @@ func TestExposureMetricResults(t *testing.T) {
 // sseEvent is one parsed server-sent event.
 type sseEvent struct{ id, event, data string }
 
-// readEvents parses SSE frames until n events are read or the body ends.
-func readEvents(t *testing.T, sc *bufio.Scanner, n int) (events []sseEvent, retry string) {
-	t.Helper()
-	var cur sseEvent
-	for sc.Scan() {
-		line := sc.Text()
-		switch {
-		case line == "":
-			if cur.event != "" {
-				events = append(events, cur)
-				if len(events) == n {
-					return events, retry
-				}
-			}
-			cur = sseEvent{}
-		case strings.HasPrefix(line, "retry: "):
-			retry = strings.TrimPrefix(line, "retry: ")
-		case strings.HasPrefix(line, "id: "):
-			cur.id = strings.TrimPrefix(line, "id: ")
-		case strings.HasPrefix(line, "event: "):
-			cur.event = strings.TrimPrefix(line, "event: ")
-		case strings.HasPrefix(line, "data: "):
-			cur.data = strings.TrimPrefix(line, "data: ")
-		}
-	}
-	return events, retry
-}
-
 func seedExposures(t *testing.T, s *Server, ts *httptest.Server, n int) {
 	t.Helper()
 	for i := 0; i < n; i++ {
@@ -320,71 +293,150 @@ func seedExposures(t *testing.T, s *Server, ts *httptest.Server, n int) {
 	time.Sleep(30 * time.Millisecond) // let the logger flush
 }
 
-func TestResultsStream(t *testing.T) {
-	s, ts := newServer(t)
-	seedExposures(t, s, ts, 200)
-
-	r, err := http.Get(ts.URL + "/results/e/stream?metric=m&interval=100ms&max=3")
+// openStream opens GET /config/stream on srv with optional Last-Event-ID.
+func openStream(t *testing.T, ctx context.Context, url, lastID string) (*http.Response, *bufio.Scanner) {
+	t.Helper()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if lastID != "" {
+		req.Header.Set("Last-Event-ID", lastID)
+	}
+	r, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Body.Close()
+	t.Cleanup(func() { r.Body.Close() })
 	if r.StatusCode != 200 {
 		t.Fatalf("status %d", r.StatusCode)
 	}
+	return r, bufio.NewScanner(r.Body)
+}
+
+// nextFrame reads the next event or comment frame, skipping the retry frame.
+func nextFrame(t *testing.T, sc *bufio.Scanner) (ev sseEvent, comment string) {
+	t.Helper()
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == "":
+			if ev.event != "" || comment != "" {
+				return ev, comment
+			}
+		case strings.HasPrefix(line, ":"):
+			comment = strings.TrimSpace(strings.TrimPrefix(line, ":"))
+		case strings.HasPrefix(line, "id: "):
+			ev.id = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "event: "):
+			ev.event = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			ev.data = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	t.Fatal("stream ended")
+	return
+}
+
+// configEvent checks that ev is a config event for version v and returns it.
+func configEvent(t *testing.T, ev sseEvent, v int64) assign.Config {
+	t.Helper()
+	if ev.event != "config" || ev.id != fmt.Sprint(v) {
+		t.Fatalf("got %+v, want config event id %d", ev, v)
+	}
+	var cfg assign.Config
+	if err := json.Unmarshal([]byte(ev.data), &cfg); err != nil {
+		t.Fatalf("data not a config: %v", err)
+	}
+	if cfg.Version != v {
+		t.Fatalf("data has version %d, id says %d", cfg.Version, v)
+	}
+	return cfg
+}
+
+func TestConfigStreamPushesChanges(t *testing.T) {
+	s, ts := newServer(t)
+	r, sc := openStream(t, context.Background(), ts.URL+"/config/stream", "")
 	if ct := r.Header.Get("Content-Type"); ct != "text/event-stream" {
 		t.Fatalf("content type %q", ct)
 	}
 	if cc := r.Header.Get("Cache-Control"); cc != "no-cache" {
 		t.Fatalf("cache control %q", cc)
 	}
-	start := time.Now()
-	events, retry := readEvents(t, bufio.NewScanner(r.Body), 10)
-	if len(events) != 3 {
-		t.Fatalf("max=3 gave %d events", len(events))
+	// A new client gets the current config at once.
+	ev, _ := nextFrame(t, sc)
+	configEvent(t, ev, 1)
+
+	// An admin change reaches the open stream with the whole new config.
+	if code, body := call(t, "POST", ts.URL+"/admin/experiments/e/pause", "t-admin", "", map[string]any{"revision": 2, "reason": "x"}, nil); code != 200 {
+		t.Fatal(code, body)
 	}
-	if retry != "100" {
-		t.Fatalf("retry %q, want 100", retry)
+	ev, _ = nextFrame(t, sc)
+	cfg := configEvent(t, ev, 2)
+	if cfg.Experiments[0].Status != assign.StatusPaused {
+		t.Fatalf("pushed config has status %s, want paused", cfg.Experiments[0].Status)
 	}
-	for i, ev := range events {
-		if ev.id != fmt.Sprint(i+1) || ev.event != "readout" {
-			t.Fatalf("event %d = %+v", i, ev)
-		}
-		var out map[string]any
-		if err := json.Unmarshal([]byte(ev.data), &out); err != nil {
-			t.Fatalf("event %d data not JSON: %v", i, err)
-		}
-		if out["experiment"] != "e" || out["controlN"] == nil {
-			t.Fatalf("event %d readout %v", i, out)
-		}
-	}
-	// Events 2 and 3 wait one interval each.
-	if el := time.Since(start); el < 150*time.Millisecond {
-		t.Fatalf("3 events in %v: interval not honoured", el)
+	if s.Client.Config().Version != 2 {
+		t.Fatal("instance not at version 2")
 	}
 }
 
-func TestResultsStreamValidation(t *testing.T) {
+func TestConfigStreamRetryHasJitter(t *testing.T) {
 	_, ts := newServer(t)
-	for _, q := range []string{
-		"/results/e/stream",                               // no metric
-		"/results/e/stream?metric=m&interval=1ms",         // too short
-		"/results/e/stream?metric=m&interval=2h",          // too long
-		"/results/e/stream?metric=m&interval=soon",        // not a duration
-		"/results/e/stream?metric=m&max=0",                // not positive
-		"/results/e/stream?metric=m&guardrail=bad",        // bad guardrail
-		"/results/missing/stream?metric=m&interval=100ms", // unknown experiment
-	} {
+	r, err := http.Get(ts.URL + "/config/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	sc := bufio.NewScanner(r.Body)
+	if !sc.Scan() || !strings.HasPrefix(sc.Text(), "retry: ") {
+		t.Fatalf("first line %q, want retry", sc.Text())
+	}
+	ms, err := strconv.Atoi(strings.TrimPrefix(sc.Text(), "retry: "))
+	if err != nil || ms < int(RetryBase.Milliseconds()) || ms >= int((RetryBase+RetryJitter).Milliseconds()) {
+		t.Fatalf("retry %q outside [base, base+jitter)", sc.Text())
+	}
+}
+
+func TestConfigStreamResumes(t *testing.T) {
+	s, ts := newServer(t)
+	s.Heartbeat = 30 * time.Millisecond
+	if code, body := call(t, "POST", ts.URL+"/admin/experiments/e/pause", "t-admin", "", map[string]any{"revision": 2, "reason": "x"}, nil); code != 200 {
+		t.Fatal(code, body)
+	}
+	waitClientVersion(t, s, 2)
+
+	// Reconnecting with an older version: the current config comes at once.
+	_, sc := openStream(t, context.Background(), ts.URL+"/config/stream", "1")
+	ev, _ := nextFrame(t, sc)
+	configEvent(t, ev, 2)
+
+	// Up to date (?since works like Last-Event-ID): only heartbeats until a change.
+	_, sc2 := openStream(t, context.Background(), ts.URL+"/config/stream?since=2", "")
+	if ev, comment := nextFrame(t, sc2); ev.event != "" || comment != "ping" {
+		t.Fatalf("up-to-date client got %+v %q, want a heartbeat", ev, comment)
+	}
+	if code, body := call(t, "POST", ts.URL+"/admin/experiments/e/resume", "t-admin", "", map[string]any{"revision": 3, "reason": "y"}, nil); code != 200 {
+		t.Fatal(code, body)
+	}
+	for {
+		ev, _ := nextFrame(t, sc2)
+		if ev.event != "" {
+			configEvent(t, ev, 3)
+			break
+		}
+	}
+}
+
+func TestConfigStreamValidation(t *testing.T) {
+	_, ts := newServer(t)
+	for _, q := range []string{"?since=abc", "?since=-1", "?since=1.5"} {
 		var out map[string]string
-		if code := get(t, ts.URL+q, &out); code != 400 || out["error"] == "" {
+		if code := get(t, ts.URL+"/config/stream"+q, &out); code != 400 || out["error"] == "" {
 			t.Fatalf("%s: code %d body %v", q, code, out)
 		}
 	}
 }
 
-func TestResultsStreamStopsOnDisconnect(t *testing.T) {
-	s, ts := newServer(t)
-	seedExposures(t, s, ts, 200)
+func TestConfigStreamStopsOnDisconnect(t *testing.T) {
+	s, _ := newServer(t)
 	done := make(chan struct{})
 	h := s.Handler()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -394,12 +446,8 @@ func TestResultsStreamStopsOnDisconnect(t *testing.T) {
 	defer srv.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/results/e/stream?metric=m&interval=100ms", nil)
-	r, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ev, _ := readEvents(t, bufio.NewScanner(r.Body), 1); len(ev) != 1 {
+	r, sc := openStream(t, ctx, srv.URL+"/config/stream", "")
+	if ev, _ := nextFrame(t, sc); ev.event != "config" {
 		t.Fatal("no first event")
 	}
 	cancel()

@@ -79,6 +79,11 @@ type Client struct {
 	lastMissed    atomic.Int64 // last version that pub/sub failed to deliver
 	lastRefresh   atomic.Int64 // unix nanos of the last config swap
 	lastVia       atomic.Value // "initial", "push" or "poll"
+
+	// changed is closed and replaced at every config swap, so any number of
+	// waiters (open /config/stream connections) wake up at once.
+	changedMu sync.Mutex
+	changed   chan struct{}
 }
 
 // Options for New.
@@ -120,7 +125,7 @@ func New(ctx context.Context, o Options) (*Client, error) {
 	c := &Client{
 		src: o.Source, srcName: o.SourceName, bus: o.Bus,
 		poll: o.PollInterval, jitter: o.Jitter, grace: o.MissedPushGrace,
-		log: o.Logger, stopCh: make(chan struct{}),
+		log: o.Logger, stopCh: make(chan struct{}), changed: make(chan struct{}),
 	}
 	// Subscribe before the initial fetch so that a version published between
 	// the fetch and the loop starting is announced, not lost.
@@ -151,6 +156,15 @@ func (c *Client) Config() *Config { return c.cfg.Load() }
 // servers holding the same version give the same answer for the same unit.
 func (c *Client) Evaluate(unit string) Result { return c.cfg.Load().Evaluate(unit) }
 
+// Changed returns a channel that is closed at the next config swap. To wait
+// for a version newer than the one in hand without missing a swap, take the
+// channel first, then read Config, then wait on the channel.
+func (c *Client) Changed() <-chan struct{} {
+	c.changedMu.Lock()
+	defer c.changedMu.Unlock()
+	return c.changed
+}
+
 // Close stops the refresh loop.
 func (c *Client) Close() { close(c.stopCh); c.wg.Wait() }
 
@@ -179,6 +193,10 @@ func (c *Client) refresh(ctx context.Context, via string) (bool, error) {
 		return false, nil // stale or duplicate announcement
 	}
 	c.cfg.Store(cfg)
+	c.changedMu.Lock()
+	close(c.changed)
+	c.changed = make(chan struct{})
+	c.changedMu.Unlock()
 	c.Refreshes.Add(1)
 	switch via {
 	case "push":

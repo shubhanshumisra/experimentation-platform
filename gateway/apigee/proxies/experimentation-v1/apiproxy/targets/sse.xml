@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <TargetEndpoint name="sse">
-  <Description>Same Cloud Run service, used only for /results/{exp}/stream (separate SSE target, as the Apigee docs recommend).</Description>
+  <Description>Same Cloud Run service, used only for /config/stream (separate SSE target, as the Apigee docs recommend).</Description>
   <PreFlow name="PreFlow">
     <Request/>
     <Response/>

@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -186,10 +187,13 @@ func serve(args []string) error {
 		}
 		srv.Admin = &admin.Service{Store: store, Publisher: assign.NewPublisher(nil, bus)}
 	}
-	hs := &http.Server{Addr: *addr, Handler: srv.Handler()}
+	// Requests inherit ctx, so open /config/stream connections end at shutdown
+	// (their clients reconnect to another instance) instead of holding it up.
+	hs := &http.Server{Addr: *addr, Handler: srv.Handler(),
+		BaseContext: func(net.Listener) context.Context { return ctx }}
 	go func() {
 		<-ctx.Done()
-		// Give in-flight requests (and open SSE streams, which end on shutdown) up to 10 s.
+		// Give in-flight requests up to 10 s.
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = hs.Shutdown(sctx)

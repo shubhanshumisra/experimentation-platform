@@ -15,7 +15,7 @@ client ──HTTPS──> Apigee X  (env group host, basePath /v1/exp)
                    │  VerifyAPIKey -> SpikeArrest -> Quota      (every call except /healthz)
                    │  OAuthV2 VerifyAccessToken, one scope per admin route (/admin/experiments/...)
                    │  ResponseCache 5 s                          (GET /results/{exp})
-                   │  EventFlow, separate "sse" target           (GET /results/{exp}/stream)
+                   │  EventFlow, separate "sse" target           (GET /config/stream)
                    └──HTTPS + Google ID token (proxy service account)──> Cloud Run (private, run.invoker)
 client ──POST /v1/oauth/token (client_credentials)──> experimentation-oauth proxy (no target)
 ```
@@ -30,7 +30,7 @@ scripts/common.ps1                        settings (project, region, org, env) a
 scripts/1-deploy-backend.ps1              Cloud Run deploy from source, private, + proxy service account
 scripts/2-deploy-proxies.ps1              bundle, import revisions, deploy with the service account
 scripts/3-setup-products.ps1              API products (2 tiers + 3 admin roles), developer, five apps, keys
-scripts/4-smoke-test.ps1                  end-to-end checks (keys, admin roles and scopes, revisions, idempotency, cache, SSE, 404, private backend)
+scripts/4-smoke-test.ps1                  end-to-end checks (keys, admin roles and scopes, revisions, idempotency, cache, SSE config stream, 404, private backend)
 scripts/5-load-test.ps1                   offers more load than each tier allows (uses cmd/gwload)
 ```
 
@@ -82,10 +82,13 @@ burst is rejected before it consumes quota.
 **Why the stream has its own target.** Apigee streams `text/event-stream`
 responses event by event through an `EventFlow`, and its docs recommend a
 separate TargetEndpoint for SSE so buffered and streamed responses do not share
-one definition. The stream is never cached, and the backend sends a `retry:`
-hint plus a numbered `id:` per event. The backend validates the request and
-computes the first readout *before* it sends headers, so a bad request still
-gets a normal 400 JSON error instead of a 200 stream with an error inside.
+one definition. The stream (`GET /config/stream`) pushes each new config
+version to clients and is never cached. Every event's `id:` is the config
+version, so a reconnecting EventSource resumes with `Last-Event-ID`; the
+backend sends a randomized `retry:` hint and a heartbeat comment every 25 s so
+idle streams are not cut, and validates `since` before it sends headers, so a
+bad request still gets a normal 400 JSON error. The target's 5-minute I/O
+timeout only bounds a silent stream; clients reconnect and resume.
 
 **Caching readouts is safe for 5 seconds.** A readout scans every exposure of
 an experiment; dashboards poll it. Results change slowly relative to 5 s, and

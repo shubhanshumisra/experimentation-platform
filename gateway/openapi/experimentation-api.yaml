@@ -37,11 +37,11 @@ tags:
   - name: ingestion
     description: Exposure and metric events
   - name: config
-    description: Versioned assignment config (read-only; changes go through the admin API)
+    description: Versioned assignment config, read once or pushed as it changes (read-only; changes go through the admin API)
   - name: admin
     description: Experiment lifecycle, with role-based access through OAuth scopes
   - name: results
-    description: Experiment readouts, one-shot or streamed
+    description: Experiment readouts
   - name: ops
     description: Health checks
 security:
@@ -141,6 +141,49 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Config" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+  /config/stream:
+    get:
+      tags: [config]
+      summary: Config changes pushed as server-sent events
+      description: |
+        `text/event-stream`. Each event carries the whole config, so a client
+        never needs a second request: `id: <config version>` / `event: config` /
+        `data: <Config JSON>`. A new client gets the current config at once; a
+        client that reconnects with an older version (`Last-Event-ID` header or
+        `since`) gets the current one at once; an up-to-date client gets nothing
+        until the next change. Versions that came and went while a client was
+        away are skipped. The first frame is `retry: <ms>` (2-5 s, random per
+        connection, so reconnects after an instance stops are spread out); idle
+        streams carry a `: ping` comment every 25 s. Not cached. Clients should
+        still poll `GET /config` now and then in case a stream silently stalls.
+      operationId: streamConfig
+      parameters:
+        - name: since
+          in: query
+          description: Config version the client already has (same as the Last-Event-ID header).
+          schema: { type: integer, minimum: 0 }
+        - name: Last-Event-ID
+          in: header
+          description: Sent by a browser EventSource when it reconnects; the last config version it received.
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                example: |
+                  retry: 3412
+
+                  id: 7
+                  event: config
+                  data: {"version":7,"holdout":{...},"layers":[...],"experiments":[...]}
+
+                  : ping
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
   /admin/experiments:
@@ -546,48 +589,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
-  /results/{exp}/stream:
-    get:
-      tags: [results]
-      summary: Live readouts as server-sent events
-      description: |
-        `text/event-stream`. Each event is
-        `id: <n>` / `event: readout` / `data: <Readout JSON>` (or `event: error`
-        with `{"error": ...}` if one readout fails; the stream continues).
-        The first frame is `retry: <interval ms>`. The stream ends after `max`
-        events or when the client disconnects. Not cached. Each readout
-        says whether the planned sample size has been reached (`final`).
-      operationId: streamResults
-      parameters:
-        - $ref: "#/components/parameters/Exp"
-        - $ref: "#/components/parameters/Metric"
-        - $ref: "#/components/parameters/Alpha"
-        - $ref: "#/components/parameters/PlannedN"
-        - $ref: "#/components/parameters/Guardrail"
-        - name: interval
-          in: query
-          description: Time between readouts, a Go duration from 100ms to 1m.
-          schema: { type: string, default: 2s, example: 500ms }
-        - name: max
-          in: query
-          description: "Stop after this many events (default: until disconnect)."
-          schema: { type: integer, minimum: 1 }
-      responses:
-        "200":
-          description: Event stream
-          content:
-            text/event-stream:
-              schema:
-                type: string
-                example: |
-                  retry: 2000
 
-                  id: 1
-                  event: readout
-                  data: {"experiment":"monthly_price","metric":"lessons", ...}
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthorized" }
-        "429": { $ref: "#/components/responses/TooManyRequests" }
 components:
   securitySchemes:
     apiKey:

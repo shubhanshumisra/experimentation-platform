@@ -29,6 +29,11 @@ an Apigee X gateway in front:
   every change is a new versioned document in MongoDB; Redis only announces
   the version. Instances refresh after a random jitter, and poll the latest
   version so a lost message is caught (and counted) within one poll interval.
+- **Config changes pushed to clients** (`GET /config/stream`): server-sent
+  events carry each new config version, whole, to the apps, browsers and
+  services holding a stream to an instance, so they evaluate locally without
+  polling. Reconnects resume from `Last-Event-ID`, with a randomized `retry:`
+  so clients of a stopped instance do not all reconnect at once.
 - **Exposure logger** (`internal/exposure`): non-blocking, batched async writes
   of exposures and metric events to ClickHouse (or memory for tests).
 - **Readouts** (`internal/stats`, `internal/analysis`): per arm, the
@@ -37,7 +42,7 @@ an Apigee X gateway in front:
   every arm reaches the planned sample size** (`plannedN`); before that it
   carries a "not final" warning, since reading a fixed-horizon test early
   inflates false positives (measured below). Exposed as
-  `GET /results/{exp}` and as a server-sent-events stream.
+  `GET /results/{exp}`.
 - **Simulation** (`internal/sim`): thousands of A/A and A/B experiments through
   the real assigner and statistics, measuring false-positive rate, the cost of
   peeking, power and CUPED's variance reduction. Output lands in `results/`.
@@ -45,7 +50,7 @@ an Apigee X gateway in front:
   service: OpenAPI 3 spec, API keys and products (free / pro tiers, plus one
   product per admin role), OAuth 2.0 client credentials with per-route scope
   checks, spike arrest and quota, a response cache on readouts, uniform JSON
-  errors and SSE pass-through. See [gateway/README.md](gateway/README.md).
+  errors and SSE pass-through for the config stream. See [gateway/README.md](gateway/README.md).
 
 ## How a change reaches users
 
@@ -57,12 +62,23 @@ admin panel ──HTTPS──> Apigee (API key + token scope) ──> admin API
                                                            │ 4. publish "version N+1" on Redis
 every instance <── Redis ──┘ waits 0-jitter, reads MongoDB, swaps its in-memory config
                <── poll ───  every -poll interval: is there a version newer than mine?
+                                   │
+clients (apps, browsers, services) <── SSE /config/stream ── each instance pushes the new config, whole
+                                   <── GET /config ──────── now and then, in case a stream stalls
 ```
 
 Instances answer `/assign` from memory, so MongoDB is not on the request
 path. If saving succeeds but the Redis publish fails, the change still counts
 (the response says `announced: false`); instances pick it up at their next
 poll.
+
+The two push hops do different jobs. Redis fans a change out **between
+instances**: a client connected to instance B still hears about a change made
+through instance A. SSE is the **last hop**, from an instance to the clients
+connected to it, over plain HTTP that apps and browsers can hold open (they
+cannot subscribe to Redis). MongoDB stays the source of truth for both: it
+holds every config version and the change history, and it is what instances
+read at start-up, after an announcement, and when polling.
 
 ## Serving rule
 
@@ -127,7 +143,7 @@ curl 'localhost:8089/assign?unit=user-42'
 curl -X POST localhost:8089/exposure -d '{"unit":"user-42","exp":"monthly_price","variant":"A"}'
 curl -X POST localhost:8089/metric   -d '{"unit":"user-42","metric":"lessons","value":3}'
 curl 'localhost:8089/results/monthly_price?metric=lessons&plannedN=4000&guardrail=latency_ms:10:lower'
-curl -N 'localhost:8089/results/monthly_price/stream?metric=lessons&interval=1s&max=5'
+curl -N 'localhost:8089/config/stream'      # current config at once, then every change (try an admin action below)
 
 E='Authorization: Bearer dev-editor-token'; A='Authorization: Bearer dev-admin-token'
 curl -X POST localhost:8089/admin/experiments -H "$E" -d '{"key":"home_screen","layer":"onboarding","arms":4,
@@ -193,7 +209,7 @@ cmd/gwload              open-loop load generator for the gateway
 internal/assign         hash, config + validation, serving rule, lifecycle, SDK client (push+poll)
 internal/admin          admin service: revision checks, idempotency, retries, change history
 internal/auth           scopes, roles, gateway-header and bearer-token authenticators
-internal/api            HTTP API: assign, exposure, metric, results (+SSE), admin routes
+internal/api            HTTP API: assign, config (+SSE stream), exposure, metric, results, admin routes
 internal/pubsub         Bus interface, in-process bus, Redis adapter
 internal/configstore    versioned config + change history in MongoDB
 internal/exposure       Exposure/Metric types, batched async Logger, Memory and ClickHouse stores
