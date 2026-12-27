@@ -29,7 +29,7 @@ const (
 // Roles maps each role to its scopes. Each role includes the ones below it.
 var Roles = map[string][]string{
 	"viewer":          {ScopeRead},
-	"editor":          {ScopeRead, ScopeWrite},
+	"editor":          {ScopeRead, ScopeWrite, ScopeStart},
 	"lifecycle_admin": {ScopeRead, ScopeWrite, ScopeStart, ScopeArms, ScopeScale, ScopeKill},
 }
 

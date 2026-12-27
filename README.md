@@ -100,10 +100,13 @@ units; the response warns that data from before and after cannot be combined.
 |---------------------|------------------------------------------|:------:|:------:|:---------------:|
 | `experiments.read`  | list, get, history                       | yes    | yes    | yes             |
 | `experiments.write` | register, edit (while ready), cancel     |        | yes    | yes             |
-| `experiments.start` | start                                    |        |        | yes             |
+| `experiments.start` | start                                    |        | yes    | yes             |
 | `experiments.arms`  | set an arm's behaviour, pause, resume, reshuffle |  |        | yes             |
 | `experiments.scale` | scale, graduate                          |        |        | yes             |
 | `experiments.kill`  | kill                                     |        |        | yes             |
+
+Editors set an experiment up and launch it; changing it once users are in it
+(adjust arms, pause, resume, scale, graduate, kill) needs a lifecycle admin.
 
 Roles live in code (`auth.Roles`); grants live in a tokens file mounted at
 start-up (`-auth-tokens` or `$AUTH_TOKENS_FILE`, a secret in production; see
@@ -142,8 +145,8 @@ curl -N 'localhost:8089/config/stream'      # current config at once, then every
 E='Authorization: Bearer dev-editor-token'; A='Authorization: Bearer dev-admin-token'
 curl -X POST localhost:8089/admin/experiments -H "$E" -d '{"key":"home_screen","layer":"onboarding","arms":4,
      "serve":{"control":"old_home","A":"new_home","B":"old_home","C":"old_home"},"reason":"new home screen, 25% first"}'
-curl -X POST localhost:8089/admin/experiments/home_screen/start -H "$E" -d '{"revision":1,"reason":"go"}'   # 403: editors cannot start
-curl -X POST localhost:8089/admin/experiments/home_screen/start -H "$A" -d '{"revision":1,"reason":"go"}'
+curl -X POST localhost:8089/admin/experiments/home_screen/start -H "$E" -d '{"revision":1,"reason":"go"}'   # editors may start
+curl -X POST localhost:8089/admin/experiments/home_screen/pause -H "$E" -d '{"revision":2,"reason":"bug"}'  # 403: live changes need lifecycle_admin
 curl -X POST localhost:8089/admin/experiments/home_screen/arms  -H "$A" -H 'Idempotency-Key: ramp-b' \
      -d '{"revision":2,"reason":"ramp to 50%","arm":"B","behaviour":"new_home"}'
 curl -X POST localhost:8089/admin/experiments/home_screen/kill  -H "$A" -d '{"revision":3,"reason":"crash rate up"}'

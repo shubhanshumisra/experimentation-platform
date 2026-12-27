@@ -29,8 +29,10 @@ func TestEveryActionHasAScopeAndRolesAreNested(t *testing.T) {
 		}
 		return false
 	}
-	// Editors register and cancel but cannot affect users: start needs an admin.
-	if !has("editor", ScopeFor(assign.ActRegister)) || has("editor", ScopeFor(assign.ActStart)) ||
+	// Editors register, start and cancel; changing a live experiment (arms,
+	// pause, resume, scale, graduate, kill) needs a lifecycle admin.
+	if !has("editor", ScopeFor(assign.ActRegister)) || !has("editor", ScopeFor(assign.ActStart)) ||
+		has("editor", ScopeFor(assign.ActPause)) || has("editor", ScopeFor(assign.ActScale)) ||
 		has("editor", ScopeFor(assign.ActKill)) || has("viewer", ScopeWrite) {
 		t.Fatalf("role table wrong: %v", Roles)
 	}
@@ -46,7 +48,7 @@ func TestTokens(t *testing.T) {
 	r := httptest.NewRequest("GET", "/", nil)
 	r.Header.Set("Authorization", "Bearer tok-ed")
 	p, err := tk.Authenticate(r)
-	if err != nil || p.Client != "panel-editor" || !p.Has(ScopeWrite) || p.Has(ScopeStart) {
+	if err != nil || p.Client != "panel-editor" || !p.Has(ScopeWrite) || !p.Has(ScopeStart) || p.Has(ScopeArms) {
 		t.Fatalf("%+v %v", p, err)
 	}
 	r.Header.Set("Authorization", "Bearer wrong")

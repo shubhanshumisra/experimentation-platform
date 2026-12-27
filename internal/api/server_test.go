@@ -161,9 +161,10 @@ func TestAdminRBAC(t *testing.T) {
 		{"viewer reads", "GET", "/admin/experiments", "t-viewer", nil, 200},
 		{"viewer cannot register", "POST", "/admin/experiments", "t-viewer", reg, 403},
 		{"editor registers", "POST", "/admin/experiments", "t-editor", reg, 201},
-		{"editor cannot start", "POST", "/admin/experiments/home/start", "t-editor", map[string]any{"revision": 1, "reason": "go"}, 403},
+		{"editor starts", "POST", "/admin/experiments/home/start", "t-editor", map[string]any{"revision": 1, "reason": "go"}, 200},
+		{"editor cannot ramp", "POST", "/admin/experiments/home/arms", "t-editor", map[string]any{"revision": 2, "reason": "x", "arm": "B", "behaviour": "new"}, 403},
+		{"editor cannot pause", "POST", "/admin/experiments/home/pause", "t-editor", map[string]any{"revision": 2, "reason": "x"}, 403},
 		{"editor cannot kill", "POST", "/admin/experiments/e/kill", "t-editor", map[string]any{"revision": 2, "reason": "x"}, 403},
-		{"admin starts", "POST", "/admin/experiments/home/start", "t-admin", map[string]any{"revision": 1, "reason": "go"}, 200},
 		{"admin ramps", "POST", "/admin/experiments/home/arms", "t-admin", map[string]any{"revision": 2, "reason": "no crashes", "arm": "B", "behaviour": "new"}, 200},
 		{"viewer reads history", "GET", "/admin/experiments/home/history", "t-viewer", nil, 200},
 	}
@@ -179,7 +180,7 @@ func TestAdminRBAC(t *testing.T) {
 	}
 	var h struct{ Changes []assign.Change }
 	call(t, "GET", ts.URL+"/admin/experiments/home/history", "t-viewer", "", nil, &h)
-	if len(h.Changes) != 3 || h.Changes[0].Actor != "panel-editor" || h.Changes[2].Actor != "panel-admin" ||
+	if len(h.Changes) != 3 || h.Changes[0].Actor != "panel-editor" || h.Changes[1].Actor != "panel-editor" || h.Changes[2].Actor != "panel-admin" ||
 		h.Changes[2].After.Serve["B"] != "new" || h.Changes[2].Before.Serve["B"] != "old" {
 		t.Fatalf("history %+v", h.Changes)
 	}

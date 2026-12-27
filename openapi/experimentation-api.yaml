@@ -12,7 +12,8 @@ info:
     * The admin API (`/admin/...`) needs a bearer token. Each token maps to a
       client and one role, and each operation needs one scope (shown as
       `x-required-scope`). Roles: `viewer` (experiments.read), `editor`
-      (+ write), `lifecycle_admin` (+ start, arms, scale, kill). Missing
+      (+ write, start), `lifecycle_admin` (+ arms, scale, kill: every change to
+      a live experiment). Missing
       token: 401; a role without the scope: 403.
     * Every admin write needs a `reason` and, except register, the
       experiment `revision` it was made against (a stale revision gets 409).
