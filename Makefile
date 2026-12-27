@@ -21,7 +21,7 @@ bench:
 	go test -run xxx -bench Evaluate -benchmem -count=3 ./internal/assign/
 
 serve: build
-	./bin/expctl serve -addr :8089 -redis 127.0.0.1:6379 -mongo mongodb://127.0.0.1:27017 -auth-tokens examples/dev-tokens.json
+	./bin/expctl serve -addr :8089 -redis 127.0.0.1:6379 -mongo mongodb://127.0.0.1:27017 -oauth-clients examples/dev-oauth-clients.json
 
 clean:
 	$(RM) -r bin

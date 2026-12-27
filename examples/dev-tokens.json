@@ -1,5 +1,0 @@
-{
-  "dev-viewer-token": { "client": "panel-viewer", "role": "viewer" },
-  "dev-editor-token": { "client": "panel-editor", "role": "editor" },
-  "dev-admin-token": { "client": "panel-lifecycle-admin", "role": "lifecycle_admin" }
-}

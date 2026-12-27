@@ -1,17 +1,16 @@
-// Package auth is the admin API's role-based access control. Roles and their
-// scopes are defined once (Roles). A caller presents a bearer token; the token
-// maps to a client name and one role, and every admin route checks the one
-// scope it needs. Neither roles nor grants are stored in the database: they
-// come from a tokens file mounted at start-up (a secret in production).
+// Package auth is the admin API's role-based access control over OAuth 2.0.
+// Roles and their scopes are defined once (Roles). A client (an admin panel
+// backend, a script) is registered with one role; it exchanges its client ID
+// and secret for a short-lived access token at POST /oauth/token (the
+// client-credentials grant), and the token carries its scopes. Every admin
+// route checks the one scope it needs. Neither clients nor keys are stored in
+// the database: they come from files mounted at start-up (secrets in
+// production). See oauth.go.
 package auth
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
-	"os"
-	"strings"
 
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/assign"
 )
@@ -65,48 +64,4 @@ var ErrUnauthenticated = errors.New("missing or invalid credentials")
 // Authenticator turns a request into a Principal.
 type Authenticator interface {
 	Authenticate(r *http.Request) (Principal, error)
-}
-
-// TokenGrant is one entry of a local tokens file.
-type TokenGrant struct {
-	Client string `json:"client"`
-	Role   string `json:"role"`
-}
-
-// Tokens authenticates "Authorization: Bearer <token>" against a fixed map
-// loaded from a tokens file.
-type Tokens map[string]TokenGrant
-
-// LoadTokens reads a JSON object of token -> {client, role}.
-func LoadTokens(path string) (Tokens, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var t Tokens
-	if err := json.Unmarshal(b, &t); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	for tok, g := range t {
-		if _, ok := Roles[g.Role]; !ok || g.Client == "" {
-			return nil, fmt.Errorf("%s: token %.4s...: needs a client and one of the roles viewer, editor, lifecycle_admin", path, tok)
-		}
-	}
-	return t, nil
-}
-
-func (t Tokens) Authenticate(r *http.Request) (Principal, error) {
-	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok {
-		return Principal{}, ErrUnauthenticated
-	}
-	g, ok := t[tok]
-	if !ok {
-		return Principal{}, ErrUnauthenticated
-	}
-	p := Principal{Client: g.Client, Scopes: map[string]bool{}}
-	for _, s := range Roles[g.Role] {
-		p.Scopes[s] = true
-	}
-	return p, nil
 }

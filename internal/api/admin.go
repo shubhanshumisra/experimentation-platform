@@ -11,7 +11,7 @@ import (
 )
 
 // adminRoutes mounts the control-plane API. Every route needs one scope
-// (auth.ScopeFor), granted by the role of the caller's bearer token.
+// (auth.ScopeFor), granted by the scopes in the caller's OAuth 2.0 access token.
 //
 //	GET  /admin/experiments                     experiments.read
 //	GET  /admin/experiments/{key}               experiments.read

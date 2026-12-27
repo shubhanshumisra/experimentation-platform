@@ -25,9 +25,11 @@ Redis, and pushed to apps and services over server-sent events.
   Idempotency-Key makes a double click apply once, and every change is stored
   with who, when, why and the experiment before and after: the
   **change history** is part of the config store.
-- **Role-based access** (`internal/auth`): bearer tokens map to a client and
-  one of the roles `viewer`, `editor` and `lifecycle_admin`; each admin route
-  checks one scope (`experiments.read|write|start|arms|scale|kill`).
+- **Role-based access over OAuth 2.0** (`internal/auth`): each admin client
+  is registered with one of the roles `viewer`, `editor` and
+  `lifecycle_admin`, and gets a 15-minute access token from `POST /oauth/token`
+  (client-credentials grant). The token carries the role's scopes; each admin
+  route checks one (`experiments.read|write|start|arms|scale|kill`).
 - **Shared config, push + poll** (`internal/configstore`, `internal/pubsub`):
   every change is a new versioned document in MongoDB; Redis only announces
   the version. Instances refresh after a random jitter, and poll the latest
@@ -42,8 +44,9 @@ Redis, and pushed to apps and services over server-sent events.
 ## How a change reaches users
 
 ```
-admin panel ──HTTPS + bearer token──> admin API (any instance)
-                                        │ 1. check the token's role has the scope
+admin panel ──client ID + secret──> POST /oauth/token ──> access token (15 min)
+admin panel ──HTTPS + access token──> admin API (any instance)
+                                        │ 1. verify the token, check it has the scope
                                         │ 2. read latest config from MongoDB
                                         │ 3. check revision, apply the action
                                         │ 4. save as version N+1 with the change record
@@ -108,10 +111,40 @@ units; the response warns that data from before and after cannot be combined.
 Editors set an experiment up and launch it; changing it once users are in it
 (adjust arms, pause, resume, scale, graduate, kill) needs a lifecycle admin.
 
-Roles live in code (`auth.Roles`); grants live in a tokens file mounted at
-start-up (`-auth-tokens` or `$AUTH_TOKENS_FILE`, a secret in production; see
-`examples/dev-tokens.json`). The token's client is recorded as the actor in
-the change history. MongoDB stores experiments and their history, never roles.
+Roles live in code (`auth.Roles`). Clients live in a file mounted at start-up
+(`-oauth-clients` or `$OAUTH_CLIENTS_FILE`; see `examples/dev-oauth-clients.json`)
+that holds each client's role and the SHA-256 of its secret, never the secret
+itself. `expctl oauth-client panel-backend editor` prints a new secret and its
+entry.
+
+### OAuth 2.0 tokens
+
+- **Grant.** Client credentials (RFC 6749 section 4.4): the callers are
+  services such as an admin panel's backend, not browsers, so there is no
+  user login or redirect. A person's identity, if the panel has one, stays in
+  the panel; the API records the client.
+- **Token.** A JWT access token (RFC 9068) signed with Ed25519, holding the
+  client, its scopes, issuer, audience and a 15-minute expiry. A client may
+  ask for fewer scopes than its role allows (`scope=experiments.read`), never
+  more (`invalid_scope`).
+- **Verification.** Every admin instance verifies the signature locally with
+  the shared key (`-oauth-key` or `$OAUTH_SIGNING_KEY_FILE`, made with
+  `expctl oauth-keygen`): no database or token-service call per request, so
+  any instance accepts a token issued by any other. The verifier accepts only
+  its own header (`alg: EdDSA`), which rules out `alg: none` and
+  algorithm-swap tokens. Without a key file, a process makes a random key:
+  fine for one local instance, wrong for several.
+- **Trade-off.** Tokens cannot be revoked before they expire; the short
+  lifetime bounds that, and removing a client from the file stops it getting
+  new ones. Revocation lists or opaque tokens with introspection would close
+  the gap at the cost of a lookup per request.
+- **Upgrading to an identity provider.** If the company already runs one
+  (Keycloak, Auth0, Okta), it can issue the tokens instead: the API would
+  check them against the provider's public keys (JWKS), and the scope checks
+  stay as they are.
+
+The token's client is recorded as the actor in the change history. MongoDB
+stores experiments and their history, never roles, clients or keys.
 
 ## Why there is no API gateway
 
@@ -120,7 +153,7 @@ the config once and then hold one stream each, evaluating assignments
 locally. There is little traffic to rate-limit and nothing worth caching (the
 config is already served from memory and pushed when it changes), so a
 gateway's quotas and caches would protect nothing. Access control is the real
-need, and the backend does it with role-scoped tokens. Put the service behind
+need, and the backend does it with OAuth 2.0 scoped tokens. Put the service behind
 your existing load balancer or ingress; keep `/internal/sync` off its public
 routes.
 
@@ -136,13 +169,17 @@ make test-integration # same tests with the MongoDB store and Redis bus exercise
 Several instances that share config: give each one the same `-mongo` (or
 `$MONGO_URI`) and `-redis`; run serving-only instances with `-admin=false`.
 
-Serve the API with `make serve` (or `./bin/expctl serve -auth-tokens examples/dev-tokens.json`), then:
+Serve the API with `make serve` (or `./bin/expctl serve -oauth-clients examples/dev-oauth-clients.json`),
+then (the dev clients' secrets are `dev-viewer-secret`, `dev-editor-secret` and
+`dev-admin-secret`; local use only):
 
 ```sh
 curl 'localhost:8089/assign?unit=user-42'
 curl -N 'localhost:8089/config/stream'      # current config at once, then every change (try an admin action below)
 
-E='Authorization: Bearer dev-editor-token'; A='Authorization: Bearer dev-admin-token'
+token() { curl -s -u "$1:$2" -d grant_type=client_credentials localhost:8089/oauth/token | jq -r .access_token; }
+E="Authorization: Bearer $(token panel-editor dev-editor-secret)"
+A="Authorization: Bearer $(token panel-lifecycle-admin dev-admin-secret)"
 curl -X POST localhost:8089/admin/experiments -H "$E" -d '{"key":"home_screen","layer":"onboarding","arms":4,
      "serve":{"control":"old_home","A":"new_home","B":"old_home","C":"old_home"},"reason":"new home screen, 25% first"}'
 curl -X POST localhost:8089/admin/experiments/home_screen/start -H "$E" -d '{"revision":1,"reason":"go"}'   # editors may start
@@ -190,15 +227,15 @@ event id.
 ## Layout
 
 ```
-cmd/expctl              CLI: serve, assign
+cmd/expctl              CLI: serve, assign, oauth-keygen, oauth-client
 internal/assign         hash, config + validation, serving rule, lifecycle, SDK client (push+poll)
 internal/admin          admin service: revision checks, idempotency, retries, change history
-internal/auth           scopes, roles, bearer-token authenticator
+internal/auth           scopes, roles, OAuth 2.0 token endpoint and JWT verifier
 internal/api            HTTP API: assign, config (+SSE stream), admin routes
 internal/pubsub         Bus interface, in-process bus, Redis adapter
 internal/configstore    versioned config + change history in MongoDB
 openapi/                OpenAPI 3 contract
-examples/               local dev bearer tokens
+examples/               local dev OAuth clients
 ```
 
 ## License

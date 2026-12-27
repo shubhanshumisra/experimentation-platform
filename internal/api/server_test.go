@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,12 +20,16 @@ import (
 	"github.com/shubhanshumishra/n13-experimentation-platform/internal/pubsub"
 )
 
-// Local bearer tokens, one per role (test values).
-var testTokens = auth.Tokens{
-	"t-viewer": {Client: "panel-viewer", Role: "viewer"},
-	"t-editor": {Client: "panel-editor", Role: "editor"},
-	"t-admin":  {Client: "panel-admin", Role: "lifecycle_admin"},
+// OAuth clients, one per role (test values). newServer fetches an access
+// token for each from POST /oauth/token; tests name them by these keys.
+var testClients = map[string]struct{ id, secret, role string }{
+	"t-viewer": {"panel-viewer", "s-viewer", "viewer"},
+	"t-editor": {"panel-editor", "s-editor", "editor"},
+	"t-admin":  {"panel-admin", "s-admin", "lifecycle_admin"},
 }
+
+// testAccess maps "t-viewer" etc. to the access token newServer obtained.
+var testAccess = map[string]string{}
 
 func newServer(t *testing.T) (*Server, *httptest.Server) {
 	t.Helper()
@@ -43,10 +48,22 @@ func newServer(t *testing.T) (*Server, *httptest.Server) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Client: client, Auth: testTokens,
-		Admin: &admin.Service{Store: store, Publisher: assign.NewPublisher(nil, bus)}}
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clients := auth.Clients{}
+	for _, c := range testClients {
+		clients[c.id] = auth.Client{SecretSHA256: auth.HashSecret(c.secret), Role: c.role}
+	}
+	s := &Server{Client: client, Auth: &auth.Verifier{Key: pub},
+		TokenEndpoint: &auth.Issuer{Key: priv, Clients: clients},
+		Admin:         &admin.Service{Store: store, Publisher: assign.NewPublisher(nil, bus)}}
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(func() { ts.Close(); client.Close() })
+	for name, c := range testClients {
+		testAccess[name] = fetchToken(t, ts.URL, c.id, c.secret)
+	}
 	return s, ts
 }
 
@@ -70,6 +87,26 @@ func send(t *testing.T, method, url string, body any) int {
 }
 
 // call sends an authenticated request; out receives the JSON response.
+// fetchToken runs the client-credentials grant against the test server.
+func fetchToken(t *testing.T, base, id, secret string) string {
+	t.Helper()
+	req, _ := http.NewRequest("POST", base+"/oauth/token", strings.NewReader("grant_type=client_credentials"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth(id, secret)
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	var out struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&out); err != nil || r.StatusCode != 200 || out.AccessToken == "" {
+		t.Fatalf("token for %s: %d %v", id, r.StatusCode, err)
+	}
+	return out.AccessToken
+}
+
 func call(t *testing.T, method, url, token, idemKey string, body, out any) (int, string) {
 	t.Helper()
 	var rd *bytes.Reader
@@ -80,6 +117,9 @@ func call(t *testing.T, method, url, token, idemKey string, body, out any) (int,
 		rd = bytes.NewReader(nil)
 	}
 	req, _ := http.NewRequest(method, url, rd)
+	if a, ok := testAccess[token]; ok {
+		token = a
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -427,5 +467,47 @@ func TestInternalSync(t *testing.T) {
 	}
 	if st.ConfigVersion != 2 || st.LastChangeVia != "push" || st.PushRefreshes != 1 || st.MissedPushes != 0 || st.PubSubSuspect {
 		t.Fatalf("sync stats = %+v, want version 2 delivered by push", st)
+	}
+}
+
+// The token endpoint is the only way into the admin API: a wrong secret gets
+// no token, and a token narrowed to experiments.read cannot start even for a
+// client whose role allows it.
+func TestOAuthTokenEndpoint(t *testing.T) {
+	_, ts := newServer(t)
+	req, _ := http.NewRequest("POST", ts.URL+"/oauth/token", strings.NewReader("grant_type=client_credentials"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth("panel-editor", "wrong")
+	r, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Body.Close()
+	if r.StatusCode != 401 || r.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("wrong secret: %d %q", r.StatusCode, r.Header.Get("Cache-Control"))
+	}
+
+	req, _ = http.NewRequest("POST", ts.URL+"/oauth/token",
+		strings.NewReader("grant_type=client_credentials&scope=experiments.read"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth("panel-editor", "s-editor")
+	r, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	json.NewDecoder(r.Body).Decode(&tok)
+	r.Body.Close()
+	body := map[string]any{"revision": 2, "reason": "x"}
+	if code, _ := call(t, "POST", ts.URL+"/admin/experiments/e/pause", tok.AccessToken, "", body, nil); code != 403 {
+		t.Fatalf("read-only token paused: %d", code)
+	}
+	if code, _ := call(t, "GET", ts.URL+"/admin/experiments", tok.AccessToken, "", nil, nil); code != 200 {
+		t.Fatalf("read-only token cannot read: %d", code)
+	}
+	if code, _ := call(t, "GET", ts.URL+"/admin/experiments", "not-a-token", "", nil, nil); code != 401 {
+		t.Fatalf("garbage token: %d", code)
 	}
 }
