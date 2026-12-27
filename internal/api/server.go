@@ -14,11 +14,14 @@ import (
 
 // Server wires the components.
 // Admin and Auth are set only on instances that serve the admin API; serving
-// instances leave them nil and only read config.
+// instances leave them nil and only read config. TokenEndpoint, when set, is
+// the OAuth 2.0 token endpoint (POST /oauth/token) that issues the access
+// tokens Auth verifies.
 type Server struct {
-	Client *assign.Client
-	Admin  *admin.Service
-	Auth   auth.Authenticator
+	Client        *assign.Client
+	Admin         *admin.Service
+	Auth          auth.Authenticator
+	TokenEndpoint http.Handler
 	// Heartbeat is the idle interval of /config/stream (0 = DefaultHeartbeat).
 	Heartbeat time.Duration
 }
@@ -31,6 +34,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /config/stream", s.configStream)
 	if s.Admin != nil && s.Auth != nil {
 		s.adminRoutes(mux)
+	}
+	if s.TokenEndpoint != nil {
+		mux.Handle("POST /oauth/token", s.TokenEndpoint)
 	}
 	// For operators: how this instance keeps its config in sync. Keep it off
 	// the public route of any load balancer in front of the service.

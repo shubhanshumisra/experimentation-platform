@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -35,6 +36,10 @@ func main() {
 		err = serve(os.Args[2:])
 	case "assign":
 		err = assignCmd(os.Args[2:])
+	case "oauth-keygen":
+		err = oauthKeygen()
+	case "oauth-client":
+		err = oauthClient(os.Args[2:])
 	default:
 		usage()
 	}
@@ -47,7 +52,9 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: expctl <command> [flags]
   serve     run the HTTP API (assign, config, config stream, admin)
-  assign    evaluate a unit against a config file`)
+  assign        evaluate a unit against a config file
+  oauth-keygen  print a new Ed25519 token-signing key (PEM) to stdout
+  oauth-client  ID ROLE: print a new client secret and its clients-file entry`)
 	os.Exit(2)
 }
 
@@ -109,7 +116,8 @@ func serve(args []string) error {
 	jitter := fs.Duration("jitter", time.Second, "max random delay before a pub/sub-triggered config read (spreads the load on the store)")
 	cfgPath := fs.String("config", "", "initial config JSON (default: built-in demo config); with -mongo it only seeds an empty store")
 	adminOn := fs.Bool("admin", true, "serve the admin API (/admin/...); run serving-only instances with -admin=false")
-	tokensPath := fs.String("auth-tokens", "", "JSON file of bearer token -> {client, role} for the admin API (or $AUTH_TOKENS_FILE; see examples/dev-tokens.json)")
+	clientsPath := fs.String("oauth-clients", "", "JSON file of OAuth client_id -> {secretSha256, role} for the admin API (or $OAUTH_CLIENTS_FILE; see examples/dev-oauth-clients.json)")
+	keyPath := fs.String("oauth-key", "", "Ed25519 PEM key that signs and verifies access tokens (or $OAUTH_SIGNING_KEY_FILE); empty = a random key per process, single instance only")
 	_ = fs.Parse(args)
 	// Cloud Run (and similar platforms) set PORT; it wins unless -addr was given.
 	if p := os.Getenv("PORT"); p != "" && !flagSet(fs, "addr") {
@@ -118,8 +126,11 @@ func serve(args []string) error {
 	if *mg == "" {
 		*mg = os.Getenv("MONGO_URI") // keeps credentials out of the command line
 	}
-	if *tokensPath == "" {
-		*tokensPath = os.Getenv("AUTH_TOKENS_FILE") // e.g. a mounted secret
+	if *clientsPath == "" {
+		*clientsPath = os.Getenv("OAUTH_CLIENTS_FILE") // e.g. a mounted secret
+	}
+	if *keyPath == "" {
+		*keyPath = os.Getenv("OAUTH_SIGNING_KEY_FILE")
 	}
 	// Cloud Run sends SIGTERM before stopping an instance.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -150,7 +161,7 @@ func serve(args []string) error {
 	defer client.Close()
 	srv := &api.Server{Client: client}
 	if *adminOn {
-		if srv.Auth, err = openAuth(*tokensPath); err != nil {
+		if srv.Auth, srv.TokenEndpoint, err = openAuth(*clientsPath, *keyPath); err != nil {
 			return err
 		}
 		srv.Admin = &admin.Service{Store: store, Publisher: assign.NewPublisher(nil, bus)}
@@ -174,19 +185,58 @@ func serve(args []string) error {
 	return nil
 }
 
-// openAuth loads the bearer tokens of the admin API. Each token maps to a
-// client and one role; the role's scopes decide which admin actions it may
-// take (see internal/auth).
-func openAuth(tokensPath string) (auth.Authenticator, error) {
-	if tokensPath == "" {
-		return nil, errors.New("the admin API needs -auth-tokens FILE (or $AUTH_TOKENS_FILE), or run with -admin=false")
+// openAuth sets up OAuth 2.0 for the admin API: a token endpoint that runs
+// the client-credentials grant for the registered clients, and a verifier for
+// the access tokens it signs. Each client has one role; a token carries that
+// role's scopes (or a subset asked for), and each admin route checks one.
+// Every instance must load the same key, or tokens from one are rejected by
+// the others.
+func openAuth(clientsPath, keyPath string) (auth.Authenticator, http.Handler, error) {
+	if clientsPath == "" {
+		return nil, nil, errors.New("the admin API needs -oauth-clients FILE (or $OAUTH_CLIENTS_FILE), or run with -admin=false")
 	}
-	t, err := auth.LoadTokens(tokensPath)
+	clients, err := auth.LoadClients(clientsPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	slog.Info("admin API bearer tokens loaded", "file", tokensPath, "tokens", len(t))
-	return t, nil
+	var key ed25519.PrivateKey
+	if keyPath == "" {
+		if _, key, err = ed25519.GenerateKey(nil); err != nil {
+			return nil, nil, err
+		}
+		slog.Warn("no -oauth-key: using a random signing key; tokens die with this process and other instances reject them")
+	} else if key, err = auth.LoadSigningKey(keyPath); err != nil {
+		return nil, nil, err
+	}
+	slog.Info("admin API OAuth clients loaded", "file", clientsPath, "clients", len(clients))
+	return &auth.Verifier{Key: key.Public().(ed25519.PublicKey)}, &auth.Issuer{Key: key, Clients: clients}, nil
+}
+
+func oauthKeygen() error {
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		return err
+	}
+	b, err := auth.EncodeSigningKey(key)
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(b)
+	return err
+}
+
+func oauthClient(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: expctl oauth-client ID ROLE   (ROLE: viewer, editor, lifecycle_admin)")
+	}
+	id, role := args[0], args[1]
+	if _, ok := auth.Roles[role]; !ok {
+		return fmt.Errorf("unknown role %q (viewer, editor, lifecycle_admin)", role)
+	}
+	secret := auth.NewSecret()
+	entry, _ := json.Marshal(map[string]auth.Client{id: {SecretSHA256: auth.HashSecret(secret), Role: role}})
+	fmt.Printf("client_id:     %s\nclient_secret: %s   (shown once; give it to the client)\nclients file:  %s\n", id, secret, entry)
+	return nil
 }
 
 // openConfigStore returns the config Source and the store the admin API

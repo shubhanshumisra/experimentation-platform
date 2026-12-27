@@ -9,11 +9,14 @@ info:
 
     * Reads (`/assign`, `/config`, `/config/stream`) are open to the apps and
       services that evaluate experiments; they carry no secrets.
-    * The admin API (`/admin/...`) needs a bearer token. Each token maps to a
-      client and one role, and each operation needs one scope (shown as
-      `x-required-scope`). Roles: `viewer` (experiments.read), `editor`
-      (+ write), `lifecycle_admin` (+ start, arms, scale, kill). Missing
-      token: 401; a role without the scope: 403.
+    * The admin API (`/admin/...`) uses OAuth 2.0. A registered client (an
+      admin panel backend, a script) exchanges its client ID and secret at
+      `POST /oauth/token` (client-credentials grant) for a short-lived JWT
+      access token carrying its role's scopes, and sends it as a bearer
+      token. Each operation needs one scope (shown as `x-required-scope`). Roles: `viewer` (experiments.read), `editor`
+      (+ write, start), `lifecycle_admin` (+ arms, scale, kill: every change to
+      a live experiment). Missing,
+      expired or forged token: 401; a token without the scope: 403.
     * Every admin write needs a `reason` and, except register, the
       experiment `revision` it was made against (a stale revision gets 409).
       An optional `Idempotency-Key` header makes a retried request apply once.
@@ -32,7 +35,9 @@ tags:
   - name: config
     description: Versioned assignment config, read once or pushed as it changes (read-only; changes go through the admin API)
   - name: admin
-    description: Experiment lifecycle, with role-based access through bearer tokens
+    description: Experiment lifecycle, with role-based access through OAuth 2.0 scopes
+  - name: oauth
+    description: OAuth 2.0 token endpoint for admin clients
   - name: ops
     description: Health checks
 paths:
@@ -142,13 +147,55 @@ paths:
 
                   : ping
         "400": { $ref: "#/components/responses/BadRequest" }
+  /oauth/token:
+    post:
+      tags: [oauth]
+      summary: Get an access token (client-credentials grant)
+      description: |
+        RFC 6749 section 4.4. Authenticate with HTTP Basic (client ID and
+        secret) or the client_id and client_secret form fields. Without
+        `scope` the token gets every scope of the client's role; a scope
+        outside the role is `invalid_scope`. Tokens are Ed25519-signed JWTs
+        that expire after 15 minutes; ask for a new one, there is no refresh
+        token.
+      operationId: issueToken
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type]
+              properties:
+                grant_type: { type: string, enum: [client_credentials] }
+                scope: { type: string, example: "experiments.read experiments.start" }
+                client_id: { type: string }
+                client_secret: { type: string, format: password }
+      responses:
+        "200":
+          description: Access token
+          headers:
+            Cache-Control: { schema: { type: string, example: no-store } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in, scope]
+                properties:
+                  access_token: { type: string }
+                  token_type: { type: string, enum: [Bearer] }
+                  expires_in: { type: integer, example: 900 }
+                  scope: { type: string, example: "experiments.read experiments.write experiments.start" }
+        "400": { $ref: "#/components/responses/OAuthError" }
+        "401": { $ref: "#/components/responses/OAuthError" }
   /admin/experiments:
     get:
       tags: [admin]
       summary: List experiments (latest stored definitions)
       operationId: adminListExperiments
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.read]
       x-required-scope: experiments.read
       responses:
         "200":
@@ -174,7 +221,7 @@ paths:
         To start small, register 4 arms and give the spare ones the baseline.
       operationId: adminRegister
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.write]
       x-required-scope: experiments.write
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -207,7 +254,7 @@ paths:
       summary: One experiment
       operationId: adminGetExperiment
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.read]
       x-required-scope: experiments.read
       responses:
         "200":
@@ -223,7 +270,7 @@ paths:
       summary: Edit a ready experiment (layer, arms, behaviours, salt)
       operationId: adminEditExperiment
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.write]
       x-required-scope: experiments.write
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -255,7 +302,7 @@ paths:
       description: Who, when, why, and the experiment before and after. Stored with the config version each change produced.
       operationId: adminHistory
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.read]
       x-required-scope: experiments.read
       responses:
         "200":
@@ -281,7 +328,7 @@ paths:
       description: ready -> cancelled.
       operationId: adminCancel
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.write]
       x-required-scope: experiments.write
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -307,7 +354,7 @@ paths:
       description: ready -> running. Arms begin receiving their behaviours. Only the lifecycle_admin role has this scope.
       operationId: adminStart
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.start]
       x-required-scope: experiments.start
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -333,7 +380,7 @@ paths:
       description: Running only. Nobody changes arm; the arm's units get the new behaviour. Control always serves the baseline and cannot be changed.
       operationId: adminSetArm
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.arms]
       x-required-scope: experiments.arms
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -359,7 +406,7 @@ paths:
       description: running -> paused. Arms and salt are kept, so resume restores the same groups.
       operationId: adminPause
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.arms]
       x-required-scope: experiments.arms
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -385,7 +432,7 @@ paths:
       description: paused -> running.
       operationId: adminResume
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.arms]
       x-required-scope: experiments.arms
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -411,7 +458,7 @@ paths:
       description: Running or paused. Data collected before and after cannot be combined; the response carries a warning.
       operationId: adminReshuffle
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.arms]
       x-required-scope: experiments.arms
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -437,7 +484,7 @@ paths:
       description: running -> scaled. The winner must be a behaviour some arm receives now.
       operationId: adminScale
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.scale]
       x-required-scope: experiments.scale
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -463,7 +510,7 @@ paths:
       description: scaled -> graduated (winner optional, must match), or running -> graduated in one step (winner required).
       operationId: adminGraduate
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.scale]
       x-required-scope: experiments.scale
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -489,7 +536,7 @@ paths:
       description: running, paused or scaled -> killed. Always a true rollback, universal control included. Cannot be restarted.
       operationId: adminKill
       security:
-        - bearerAuth: []
+        - oauth2: [experiments.kill]
       x-required-scope: experiments.kill
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
@@ -508,10 +555,19 @@ paths:
         "422": { $ref: "#/components/responses/KeyReused" }
 components:
   securitySchemes:
-    bearerAuth:
-      type: http
-      scheme: bearer
-      description: Admin token; maps to a client (recorded in the change history) and one role.
+    oauth2:
+      type: oauth2
+      description: Client-credentials access token; its client is recorded in the change history.
+      flows:
+        clientCredentials:
+          tokenUrl: /oauth/token
+          scopes:
+            experiments.read: List and read experiments and their history
+            experiments.write: Register, edit and cancel experiments that are not live
+            experiments.start: Start an experiment
+            experiments.arms: Change a live experiment's arms; pause, resume, reshuffle
+            experiments.scale: Scale or graduate the winning arm
+            experiments.kill: Kill a live experiment
   parameters:
     ExperimentKey:
       name: key
@@ -526,18 +582,28 @@ components:
       description: Any unique string per intended change. A repeat with the same key returns the first result (replayed true) instead of applying again; reusing it for a different change gets 422.
       schema: { type: string, maxLength: 200 }
   responses:
+    OAuthError:
+      description: Token request refused (RFC 6749 section 5.2)
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: { type: string, enum: [invalid_request, invalid_client, unsupported_grant_type, invalid_scope] }
+              error_description: { type: string }
     BadRequest:
       description: Invalid input
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     Unauthorized:
-      description: Missing or invalid bearer token
+      description: Missing, expired or invalid access token
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
     Forbidden:
-      description: The token's role lacks the scope this operation needs
+      description: The access token lacks the scope this operation needs
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }

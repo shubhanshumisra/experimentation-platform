@@ -1,0 +1,5 @@
+{
+  "panel-viewer": { "secretSha256": "7b96f1f5fa63a786d3989ac398275209197c140287d057fd2334340ab30231ad", "role": "viewer" },
+  "panel-editor": { "secretSha256": "392a924c74cceca2e25d3ba3386ab8734626fa6001036615efb3922a7b9f5be3", "role": "editor" },
+  "panel-lifecycle-admin": { "secretSha256": "f0f642b692ba908c91a9afe3c53878700b32e66c8132fc071109b4af48625d46", "role": "lifecycle_admin" }
+}
